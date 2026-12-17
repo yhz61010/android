@@ -13,6 +13,22 @@ pluginManagement {
      * look for its dependencies.
      */
     repositories {
+        // Try domestic mirrors before the upstream plugin repositories.
+        maven("https://maven.aliyun.com/repository/google") {
+            content {
+                includeGroupByRegex("com\\.android.*")
+                includeGroupByRegex("com\\.google.*")
+                includeGroupByRegex("androidx.*")
+            }
+            artifactUrls("https://dl.google.com/dl/android/maven2/")
+        }
+        maven("https://maven.aliyun.com/repository/central") {
+            artifactUrls("https://repo.maven.apache.org/maven2/")
+        }
+        maven("https://maven.aliyun.com/repository/gradle-plugin") {
+            artifactUrls("https://plugins.gradle.org/m2/")
+        }
+
         gradlePluginPortal()
         google {
             content {
@@ -22,13 +38,6 @@ pluginManagement {
             }
         }
         mavenCentral()
-
-        maven { url = uri("https://maven.aliyun.com/repository/google") }
-        // AliYun Gradle mirrors
-        maven { url = uri("https://maven.aliyun.com/repository/gradle-plugin") }
-        // Tencent Gradle mirrors
-        maven { url = uri("https://mirrors.cloud.tencent.com/nexus/repository/gradle-plugins/") }
-        maven { url = uri("https://mirrors.tuna.tsinghua.edu.cn/maven") }
     }
 
     // resolutionStrategy {
@@ -71,24 +80,29 @@ dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     @Suppress("UnstableApiUsage")
     repositories {
+        // Missing metadata falls through; incomplete mirrors can use upstream artifact files.
+        maven("https://maven.aliyun.com/repository/google") {
+            artifactUrls("https://dl.google.com/dl/android/maven2/")
+        }
+        maven("https://maven.aliyun.com/repository/central") {
+            artifactUrls("https://repo.maven.apache.org/maven2/")
+        }
+        maven("https://maven.aliyun.com/repository/public") {
+            content { includeGroup("com.tencent.mars") }
+        }
+        maven("https://mirrors.cloud.tencent.com/nexus/repository/maven-public/") {
+            content {
+                includeGroup("com.leovp.android")
+                includeGroup("io.karn")
+                includeGroupByRegex("com\\.github\\..+")
+            }
+            artifactUrls("https://jitpack.io")
+        }
+
         google()
         mavenCentral()
-        // mavenCentral {
-        //     isAllowInsecureProtocol = true
-        // }
-
         maven("https://jitpack.io")
-
-        maven("https://maven.aliyun.com/repository/public")
-        maven("https://maven.aliyun.com/repository/google")
-        maven("https://maven.aliyun.com/repository/central")
-        maven("https://mirrors.cloud.tencent.com/nexus/repository/maven-public/")
-        maven("https://mirrors.cloud.tencent.com/gradle/")
-
-        // maven("https://plugins.gradle.org/m2/")
-        // maven("https://maven.java.net/content/groups/public/")
-        // https://github.com/airbnb/lottie/blob/master/android-compose.md
-        maven { url = uri("https://oss.sonatype.org/content/repositories/snapshots/") }
+        maven("https://oss.sonatype.org/content/repositories/snapshots/")
     }
 }
 

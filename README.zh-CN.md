@@ -14,6 +14,8 @@
 
 [![CodeFactor](https://www.codefactor.io/repository/github/yhz61010/android/badge)](https://www.codefactor.io/repository/github/yhz61010/android)
 
+自 **2026 年 4 月 10 日** 起，本项目正式引入 AI 辅助开发和代码审查。当天[首次提交了 Claude Code 项目指南与协作规则](https://github.com/yhz61010/android/commit/28a1919870c230f3f763a94d1a3904eb046410f7)。
+
 # 注意事项
 
 项目配置：

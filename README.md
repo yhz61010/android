@@ -14,6 +14,9 @@
 
 [![CodeFactor](https://www.codefactor.io/repository/github/yhz61010/android/badge)](https://www.codefactor.io/repository/github/yhz61010/android)
 
+On **April 10, 2026**, AI assistance became a formal part of this project's development and code review workflow.
+That day, the project [added its first Claude Code guide and collaboration rules](https://github.com/yhz61010/android/commit/28a1919870c230f3f763a94d1a3904eb046410f7).
+
 # Attention
 Project configurations:
 - `minSdk` is `21` (Android 5.0) ~~`minSdk` is `24` (Android 7.0)~~

@@ -44,6 +44,12 @@
 
 使用 JDK 17 和仓库自带的 `./gradlew`；其它工具链版本读取上表配置，不在本文件重复维护版本清单。开始构建前检查实际 JDK、SDK 和所需 Native 工具是否可用；仅在文件缺失时根据 `gradle.properties.template` 初始化本地配置。Git LFS 初始化参考 `README.md` 与 `00-documents/git-lfs-guide-zh.md`。
 
+下载来源与排查：
+
+- Gradle Wrapper 默认从华为云镜像下载，仅支持一个发行包地址。镜像不可用时可手动切换到配置注释中的同版本官方地址，保留 `distributionSha256Sum` 并运行 `./gradlew --version`。升级时同步更新两个地址和官方 SHA-256，不跳过校验。
+- 插件与 Maven 依赖优先查询国内镜像。缺少元数据时继续查询后续仓库，`artifactUrls` 仅补取缺失的文件。超时或服务器错误不保证回退。排查时先用 `--refresh-dependencies --info` 核对实际来源，区分缓存复用与重新下载。
+- 修改仓库配置时同时核对根项目和 `10-configs/ffmpeg-runtime-consumer-test/settings.gradle.kts`，保留独立消费端的 `mavenLocal()` 优先级。详见[国内镜像配置说明](00-documents/2026-12-17-domestic-gradle-maven-mirrors.md)。
+
 优先验证受影响范围，不默认执行全仓 `clean` 或全量构建：
 
 | 场景 | 命令示例 |
@@ -52,7 +58,8 @@
 | Demo 集成编译 | `./gradlew :demo:assembleDevDebug` |
 | Demo 单测 | `./gradlew :demo:testDevDebugUnitTest` |
 | Demo 真机测试 | `./gradlew :demo:connectedDevDebugAndroidTest` |
-| 全仓格式与静态分析 | `./gradlew ktlintCheck detekt` |
+| 全仓 Kotlin 格式与静态分析 | `./gradlew ktlintCheck detekt` |
+| 全仓 Debug 变体 Android lint | `./gradlew lintDebug :demo:lintDevDebug` |
 | 当前聚合验证（覆盖限制见下文） | `./gradlew staticCheck` |
 | 本地发布链路 | `./gradlew publishToMavenLocal` |
 | 库发布规则合并（替换模块名） | `./gradlew :android-restricted:mergeReleaseConsumerProguardFiles --rerun-tasks` |
@@ -60,7 +67,8 @@
 `testDebugUnitTest` 不能替代带 flavor 的 `testDevDebugUnitTest`。
 当前 `staticCheck` 会漏掉普通库的 `testDebugUnitTest` / `lintDebug` 主入口，且 `ktlintCheck` / `detekt` 依赖只指向根项目。
 匹配到的 flavor debug、`lintVitalAnalyzeDebug` 等任务及其传递依赖可能执行部分 lint，但不能据此认定完整库单测、标准 lint 和全仓质量检查通过。
-完整 JVM 与质量验证需显式运行 `./gradlew testDebugUnitTest :demo:testDevDebugUnitTest ktlintCheck detekt`，受影响库的 `lintDebug` 另行指定。
+全仓 JVM 单测与 Kotlin 检查需显式运行 `./gradlew testDebugUnitTest :demo:testDevDebugUnitTest ktlintCheck detekt`。Android lint 按上表另行运行，局部检查可指定模块和变体。
+Demo 和部分库设置了 `abortOnError = false`。核对本次检查范围内各模块的 `build/reports/lint-results-<变体>.xml` 或 HTML 报告（如 `demo/build/reports/lint-results-devDebug.xml`），分别统计 `Fatal`、`Error` 和警告。报告缺失或过期时说明验证缺口，不能仅凭构建成功判定 lint 无错误。
 应用仪器测试 APK 构建和以上检查均不代表已执行真机测试。
 
 验证要求：
@@ -118,6 +126,7 @@
 
 ## 文档、记忆与 Claude 互操作
 
+- 根目录 `README.md`（英文）与 `README.zh-CN.md`（简体中文）同步维护，修改时核对两版对应章节的命令、路径和说明。`AGENTS.md` 仅维护中文。
 - AI 生成文档统一放 `00-documents/`，只维护中文，不创建英文副本或另建 `docs/`；普通文档按日期和主题命名，例如 `2026-09-16-native-review.md`。
 - 当前仓库的文档和项目记忆只收录本仓库相关内容，不引入其它项目的文档、路径、规则或历史。
 - Superpowers 设计放 `00-documents/superpowers/specs/`，计划放 `00-documents/superpowers/plans/`，实施记录放 `00-documents/superpowers/`；均使用中文。不为未启用功能创建空目录或模板。

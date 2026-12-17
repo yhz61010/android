@@ -170,7 +170,21 @@ The shared build configuration is located in `build.gradle.kts`; enabled modules
 `settings.gradle.kts`; dependency and tool versions are centralized in
 `gradle/libs.versions.toml`. The project uses JDK 17 and the checked-in Gradle Wrapper.
 
-Common commands:
+### Download sources for source builds
+
+The Wrapper downloads Gradle from Huawei Cloud and checks the ZIP against the official SHA-256.
+If the mirror is unavailable, manually set `distributionUrl` to the official URL in the comment in
+[`gradle-wrapper.properties`](gradle/wrapper/gradle-wrapper.properties). Keep the same version and
+`distributionSha256Sum`, then run `./gradlew --version`. The Wrapper uses one URL at a time.
+
+[`settings.gradle.kts`](settings.gradle.kts) checks Aliyun mirrors for plugins and dependencies
+and a Tencent Cloud mirror for selected JitPack groups. If a mirror lacks module metadata, Gradle
+continues through the remaining repositories, including the upstream sources. For mirrors with
+`artifactUrls`, Gradle can also fetch a missing JAR or AAR from the configured upstream after
+finding the metadata. Timeouts and server errors can still stop resolution.
+See the [mirror configuration notes (Chinese)](00-documents/2026-12-17-domestic-gradle-maven-mirrors.md).
+
+### Common commands
 
 ```bash
 # Build all configured modules
@@ -182,14 +196,26 @@ Common commands:
 # Run unit tests for one module
 ./gradlew :androidbase:testDebugUnitTest --rerun-tasks
 
-# Run repository-wide formatting and static analysis
+# Run JVM tests, including the flavored demo
+./gradlew testDebugUnitTest :demo:testDevDebugUnitTest
+
+# Check Kotlin formatting and run detekt across the repository
 ./gradlew ktlintCheck detekt
+
+# Run Android lint for debug variants, including the flavored demo
+./gradlew lintDebug :demo:lintDevDebug
 
 # Verify local Maven/JitPack publication artifacts
 ./gradlew publishToMavenLocal
 ```
 
-All Gradle `Test` tasks use JUnit 5. JVM tests are stored in `src/test`; device tests are stored in
+**Check the Android lint reports even when Gradle succeeds.** The demo and some libraries set
+`abortOnError = false`. Look for `Error` and `Fatal` in the current reports under each module's
+`build/reports/`, for example `demo/build/reports/lint-results-devDebug.html`.
+The aggregate `staticCheck` task covers only part of the checks above.
+
+Gradle `Test` tasks use JUnit Platform, including the Vintage engine for JUnit 4 tests such as
+Robolectric tests. JVM tests are stored in `src/test`. Device tests are stored in
 `src/androidTest`. Camera, audio, MediaCodec, MediaProjection, OpenGL, NFC, Bluetooth, and JNI/native
 changes must also be tested on physical devices. At minimum, include an API 21–26 device and a
 recent Android device when the affected API or hardware behavior differs across versions.
@@ -213,18 +239,16 @@ implementation when required.
 
 ### JitPack dependency download failure
 
-If you encounter build errors like `Could not find <library>.aar (com.github.xxx:xxx)` with the searched location pointing to a mirror repository (e.g., Tencent or Alibaba mirrors) instead of JitPack, the Gradle cache may have resolved the dependency metadata from the wrong repository.
-
-**Fix**: Clear the corrupted local cache for the affected dependency, then rebuild:
+If Gradle cannot find a JitPack artifact, check the group, module and version, then refresh
+dependency metadata and inspect the requested URLs with the following command.
 
 ```bash
-# Example: clear cache for com.github.liangjingkanji:Net
-rm -rf ~/.gradle/caches/modules-2/files-2.1/com.github.liangjingkanji
-rm -rf ~/.gradle/caches/modules-2/metadata-2.*/descriptors/com.github.liangjingkanji
-
-# Rebuild
-./gradlew :demo:assembleDevDebug
+./gradlew :demo:assembleDevDebug --refresh-dependencies --info
 ```
+
+If metadata resolves but the AAR is missing, check which repository supplied the metadata
+and whether its `artifactUrls` includes JitPack. For connection errors, check access to the
+failing host before clearing any caches.
 
 # How to use the libraries?
 
@@ -277,8 +301,8 @@ dependencies {
 
 ## Building this repository
 
-When working from a source checkout, copy `gradle.properties.template` to `gradle.properties` and
-adjust the local Gradle settings as needed. Application signing is configured per application
+Copy `gradle.properties.template` to `gradle.properties` only if the latter is missing.
+Adjust the local Gradle settings as needed. Application signing is configured per application
 module; refer to `00-documents/KEYSTORE_SECURITY_GUIDE.md` before configuring CI/CD credentials.
 
 # Upload to bintray(Maven and jcenter)

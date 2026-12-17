@@ -143,7 +143,18 @@ Demo 项目既是使用示例，也是集成检查入口。`demo` 覆盖 Android
 
 共享构建配置位于 `build.gradle.kts`，启用的模块位于 `settings.gradle.kts`，SDK、工具链、依赖和发布版本集中在 `gradle/libs.versions.toml`。项目使用 JDK 17 和仓库内置的 Gradle Wrapper。
 
-常用命令：
+### 源码构建的下载来源
+
+Wrapper 从华为云镜像下载 Gradle，并使用官方 SHA-256 校验压缩包。Wrapper 一次只使用一个地址。
+若镜像不可用，手动将 [`gradle-wrapper.properties`](gradle/wrapper/gradle-wrapper.properties) 中的
+`distributionUrl` 改为注释里的官方地址，保留相同版本和 `distributionSha256Sum`，再运行 `./gradlew --version`。
+
+[`settings.gradle.kts`](settings.gradle.kts) 优先从阿里云镜像解析插件和依赖，部分 JitPack 依赖组还会查询腾讯云镜像。
+镜像缺少模块元数据时，Gradle 会按顺序继续查询后续仓库，包括上游仓库。若镜像已有元数据但缺少 JAR 或 AAR，
+配置了 `artifactUrls` 的仓库还可从指定上游补取文件。网络超时或服务器错误仍可能中断解析。
+详见[国内镜像配置说明](00-documents/2026-12-17-domestic-gradle-maven-mirrors.md)。
+
+### 常用命令
 
 ```bash
 # 构建所有已配置模块
@@ -155,14 +166,24 @@ Demo 项目既是使用示例，也是集成检查入口。`demo` 覆盖 Android
 # 强制运行单个模块的单元测试
 ./gradlew :androidbase:testDebugUnitTest --rerun-tasks
 
-# 运行全仓库格式与静态检查
+# 运行 JVM 单测，包括带 flavor 的 Demo
+./gradlew testDebugUnitTest :demo:testDevDebugUnitTest
+
+# 全仓检查 Kotlin 格式并运行 detekt
 ./gradlew ktlintCheck detekt
+
+# 运行 Debug 变体的 Android lint，包括带 flavor 的 Demo
+./gradlew lintDebug :demo:lintDevDebug
 
 # 验证本地 Maven/JitPack 发布产物
 ./gradlew publishToMavenLocal
 ```
 
-所有 Gradle `Test` 任务均使用 JUnit 5。JVM 测试位于 `src/test`，设备测试位于 `src/androidTest`。Camera、音频、MediaCodec、MediaProjection、OpenGL、NFC、蓝牙和 JNI/Native 相关修改还必须在真机上测试。当相关 API 或硬件行为存在版本差异时，至少覆盖一台 API 21 至 26 设备和一台较新的 Android 设备。
+**即使 Gradle 构建成功，也要检查 Android lint 报告。** Demo 和部分库设置了 `abortOnError = false`。
+请检查各模块 `build/reports/` 下本次生成的报告中是否有 `Error` 或 `Fatal`，例如 `demo/build/reports/lint-results-devDebug.html`。
+聚合任务 `staticCheck` 仅覆盖上述检查的一部分。
+
+Gradle `Test` 任务使用 JUnit Platform，通过 Vintage 引擎运行 Robolectric 等 JUnit 4 测试。JVM 测试位于 `src/test`，设备测试位于 `src/androidTest`。Camera、音频、MediaCodec、MediaProjection、OpenGL、NFC、蓝牙和 JNI/Native 相关修改还必须在真机上测试。当相关 API 或硬件行为存在版本差异时，至少覆盖一台 API 21 至 26 设备和一台较新的 Android 设备。
 
 项目必须继续支持 API 21。新增 Android 或 Java API 前，应确认其 API level；需要更高版本时，必须提供 SDK 判断、AndroidX 兼容 API 或等价的低版本实现。
 
@@ -181,18 +202,14 @@ Demo 项目既是使用示例，也是集成检查入口。`demo` 覆盖 Android
 
 ## JitPack 依赖下载失败
 
-如果遇到 `Could not find <library>.aar (com.github.xxx:xxx)`，并且 Gradle 的搜索位置指向腾讯云、阿里云等镜像而不是 JitPack，可能是 Gradle 缓存从错误仓库解析了依赖元数据。
-
-清理受影响依赖的错误缓存，然后重新构建：
+如果 Gradle 找不到 JitPack 依赖，先核对依赖组、模块名和版本，再运行以下命令刷新依赖元数据并查看实际请求的地址。
 
 ```bash
-# 示例：清理 com.github.liangjingkanji:Net 缓存
-rm -rf ~/.gradle/caches/modules-2/files-2.1/com.github.liangjingkanji
-rm -rf ~/.gradle/caches/modules-2/metadata-2.*/descriptors/com.github.liangjingkanji
-
-# 重新构建
-./gradlew :demo:assembleDevDebug
+./gradlew :demo:assembleDevDebug --refresh-dependencies --info
 ```
+
+若元数据解析成功但缺少 AAR，请确认元数据来自哪个仓库，以及该仓库的 `artifactUrls` 是否包含 JitPack。
+若出现连接错误，先检查对应主机的网络连通性，避免盲目清理缓存。
 
 # 使用已发布的库
 
@@ -239,7 +256,7 @@ dependencies {
 
 ## 构建本仓库
 
-从源码构建时，将 `gradle.properties.template` 复制为 `gradle.properties`，并按需调整本地 Gradle 配置。应用签名由各个应用模块单独配置；设置 CI/CD 凭据前，请先阅读 [Keystore 安全指南](00-documents/KEYSTORE_SECURITY_GUIDE.md)。
+从源码构建时，仅在 `gradle.properties` 缺失时从 `gradle.properties.template` 复制，并按需调整本地 Gradle 配置。应用签名由各个应用模块单独配置；设置 CI/CD 凭据前，请先阅读 [Keystore 安全指南](00-documents/KEYSTORE_SECURITY_GUIDE.md)。
 
 # 上传到 Bintray（Maven 和 JCenter）
 

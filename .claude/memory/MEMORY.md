@@ -1,5 +1,5 @@
 - [User profile](user_profile.md) — Michael Leo, Git email yhzemail61010@aliyun.com, language preferences
-- [Git and code language](feedback_git_and_code_language.md) — Commits/comments in English, no Co-Authored-By
+- [Git and code language](feedback_git_and_code_language.md) — Commits/comments in English, Co-Authored-By allowed
 - [Docs in 00-documents](feedback_docs_location.md) — All generated docs go under 00-documents/, superpowers docs Chinese only
 - [Bilingual docs](feedback_bilingual_docs.md) — Documentation in both Chinese and English (except superpowers)
 - [Sync memory to repo](feedback_sync_memory.md) — Always sync memory updates to project .claude/memory/ and commit

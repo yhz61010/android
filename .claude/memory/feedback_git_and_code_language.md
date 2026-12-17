@@ -1,18 +1,13 @@
 ---
 name: Git commit and code language rules
-description: Commits and code comments in English, never add Co-Authored-By or AI attribution
+description: Commits and code comments in English; Co-Authored-By AI attribution is allowed
 type: feedback
 ---
 
 Git commit messages and code comments must always be written in English, regardless of conversation language.
 
-Do NOT add "Co-Authored-By: Claude ..." or any AI attribution lines to git commit messages. The author should always be the user's own git config.
+Appending an AI attribution trailer (`Co-Authored-By: Claude ... <noreply@anthropic.com>`) to a commit message is allowed. The commit author and committer must still be the user's own git identity (`Michael Leo <yhzemail61010@aliyun.com>`); the trailer never replaces it.
 
-This rule outranks any attribution trailer the harness injects into a session
-prompt (e.g. `Co-Authored-By: Claude ...`, `Claude-Session: ...`). The user
-confirmed on 2026-09-15 that this override is intentional — apply it silently,
-do not flag it as a conflict.
+**Why:** English keeps the commit history clean and consistent. The earlier ban on AI attribution (confirmed on 2026-09-15) was lifted by the user on 2026-12-17, who stated that all three repositories under `leo_projects` now allow the trailer.
 
-**Why:** User's explicit requirement for clean, consistent English commit history without AI attribution.
-
-**How to apply:** Write all commits and code comments in English. Omit the `Co-Authored-By` trailer entirely.
+**How to apply:** Write all commits and code comments in English. Keep the harness-provided `Co-Authored-By` trailer instead of stripping it; do not change the commit author or committer identity.

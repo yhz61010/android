@@ -4,8 +4,10 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Intent
 import android.graphics.Path
+import android.os.Build
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityEvent
+import androidx.annotation.RequiresApi
 import com.leovp.androidbase.utils.system.AccessibilityUtil
 import com.leovp.demo.basiccomponents.examples.sharescreen.client.ScreenShareClientActivity
 import com.leovp.json.toJsonString
@@ -38,10 +40,12 @@ class SimulatedClickService : AccessibilityService() {
     @Subscribe(threadMode = ThreadMode.POSTING)
     fun onReceiveEvent(touchBean: ScreenShareClientActivity.TouchBean) {
         LogContext.log.i(TAG, "onReceiveEvent: ${touchBean.toJsonString()}")
-        // if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
+            LogContext.log.w(TAG, "Simulated gestures require Android 7.0 or later.")
+            return
+        }
         when (touchBean.touchType) {
             ScreenShareClientActivity.TouchType.DRAG -> {
-                // if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 dispatchGestureDrag(
                     touchBean.x,
                     touchBean.y,
@@ -49,16 +53,10 @@ class SimulatedClickService : AccessibilityService() {
                     touchBean.dstY,
                     touchBean.duration
                 )
-                // } else {
-                //     LogContext.log.w(TAG, "Simulate drag only available as of Android 8.0")
-                // }
             }
 
             else -> dispatchGestureClick(touchBean.x.toInt(), touchBean.y.toInt())
         }
-        // } else {
-        //     LogContext.log.w(TAG, "Simulate click only available as of Android 7.0")
-        // }
     }
 
     // Attention: this callback is calling from main thread.
@@ -80,6 +78,7 @@ class SimulatedClickService : AccessibilityService() {
         )
     }
 
+    @RequiresApi(Build.VERSION_CODES.N)
     private fun dispatchGestureClick(x: Int, y: Int) {
         val path = Path()
         path.moveTo(x.toFloat(), y.toFloat())
@@ -93,7 +92,7 @@ class SimulatedClickService : AccessibilityService() {
         LogContext.log.i(TAG, "dispatchGestureClick: $click")
     }
 
-    // Simulates an L-shaped drag path: 200 pixels right, then 200 pixels down.
+    @RequiresApi(Build.VERSION_CODES.N)
     private fun dispatchGestureDrag(
         srcX: Float,
         srcY: Float,
@@ -109,32 +108,6 @@ class SimulatedClickService : AccessibilityService() {
         val drag: Boolean =
             dispatchGesture(GestureDescription.Builder().addStroke(dragGesture).build(), null, null)
         LogContext.log.i(TAG, "dispatchGestureDrag: $drag")
-    }
-
-    // Simulates an L-shaped drag path: 200 pixels right, then 200 pixels down.
-    @Suppress("unused")
-    private fun doRightThenDownDrag() {
-        val dragRightPath = Path().apply {
-            moveTo(200f, 200f)
-            lineTo(400f, 200f)
-        }
-        val dragRightDuration = 500L // 0.5 second
-
-        // The starting point of the second path must match
-        // the ending point of the first path.
-        val dragDownPath = Path().apply {
-            moveTo(400f, 200f)
-            lineTo(400f, 400f)
-        }
-        val dragDownDuration = 500L
-        GestureDescription.StrokeDescription(
-            dragRightPath,
-            0L,
-            dragRightDuration,
-            true
-        ).apply {
-            continueStroke(dragDownPath, dragRightDuration, dragDownDuration, false)
-        }
     }
 
     override fun onInterrupt() {

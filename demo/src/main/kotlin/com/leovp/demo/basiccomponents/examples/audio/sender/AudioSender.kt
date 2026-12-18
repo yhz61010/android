@@ -41,7 +41,12 @@ class AudioSender {
     }
 
     private var ctx: Context? = null
-    private val ioScope = CoroutineScope(Dispatchers.IO)
+    private val ioScope = CoroutineScope(
+        Dispatchers.IO + CoroutineExceptionHandler { _, error ->
+            LogContext.log.e(TAG, "Audio sender worker failed", error)
+            cleanupScope.launch { stop() }
+        }
+    )
 
     /**
      * Teardown runs here rather than on [ioScope]: stop() cancel-and-joins ioScope itself, and
@@ -61,6 +66,7 @@ class AudioSender {
 
     /** Makes the Activity path and the netty callback path share one teardown. */
     private val teardownGate = SuspendTeardownGate()
+    internal val isStopped: Boolean get() = teardownGate.isComplete
 
     /**
      * Set before teardown starts, checked by everything that builds a new resource - once before
@@ -104,6 +110,7 @@ class AudioSender {
                 AudioActivity.audioDecoderInfo,
                 onFailure = { error ->
                     LogContext.log.e(TAG, "Received audio playback failed", error)
+                    cleanupScope.launch { stop() }
                 },
                 type = defaultAudioType,
                 usage = AudioActivity.AUDIO_ATTR_USAGE,
@@ -175,6 +182,7 @@ class AudioSender {
                 }
 
                 override fun onStop(stopResult: Boolean) {
+                    if (!stopResult && !stopping.get()) cleanupScope.launch { stop() }
                 }
             },
             defaultAudioType,
@@ -183,14 +191,17 @@ class AudioSender {
             // here would let the far end hear its own echo.
             audioSource = MediaRecorder.AudioSource.VOICE_COMMUNICATION,
             enableAdvancedFeatures = true
-        ).apply { startRecord() }
-        micRecorder = recorder
-        // Re-check after publishing: a stop() that ran while the recorder was being built read
-        // micRecorder as null and has consumed the gate, so nothing else will ever stop it.
-        if (stopping.get()) {
-            cleanupScope.launch {
-                teardownGate.awaitCompletion()
-                recorder.stopRecordAndJoin()
+        )
+        try {
+            recorder.startRecord()
+        } finally {
+            // A failed start must still publish the recorder for the Activity's cleanup.
+            micRecorder = recorder
+            if (stopping.get()) {
+                cleanupScope.launch {
+                    teardownGate.awaitCompletion()
+                    recorder.stopRecordAndJoin()
+                }
             }
         }
     }
@@ -251,12 +262,8 @@ class AudioSender {
                 // away, and the last step's release() calling stopRetryHandler(). This step is
                 // what makes the common case cheap, not what makes the race safe.
                 //
-                // release() only reaches stopRetryHandler() past its own UNINITIALIZED guard,
-                // and it does: there is no suspension point between `senderClient = client` and
-                // the CONNECTING transition inside connect(), and start()'s job is
-                // cancel-and-joined before the last step runs, so a non-null senderClient is
-                // never UNINITIALIZED by then. A suspension point added to that stretch would
-                // reopen a NioEventLoopGroup leak - the group is built in the constructor.
+                // release() also shuts down an uninitialized client if setup failed before
+                // connect(). Join the owner job before releasing its last published client.
                 { senderClient?.disconnectManually() },
                 // Stop producing new frames.
                 { micRecorder?.stopRecordAndJoin() },

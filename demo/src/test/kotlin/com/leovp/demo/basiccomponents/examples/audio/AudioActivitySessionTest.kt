@@ -15,6 +15,8 @@ import com.leovp.audio.aac.AacFilePlayer
 import com.leovp.audio.base.AudioType
 import com.leovp.audio.opus.OpusFilePlayer
 import com.leovp.demo.R
+import com.leovp.demo.basiccomponents.examples.audio.receiver.AudioReceiver
+import com.leovp.demo.basiccomponents.examples.audio.sender.AudioSender
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
@@ -56,6 +58,39 @@ class AudioActivitySessionTest {
     fun tearDown() {
         unmockkAll()
         stopKoin()
+    }
+
+    @Test
+    fun `a running call ignores repeated starts and a stopped call can restart`() {
+        shadowOf(RuntimeEnvironment.getApplication())
+            .grantPermissions(Manifest.permission.RECORD_AUDIO)
+        mockkConstructor(AudioReceiver::class, AudioSender::class)
+        val starts = CountDownLatch(4)
+        coEvery { anyConstructed<AudioReceiver>().startServer(any()) } answers {
+            starts.countDown()
+        }
+        every { anyConstructed<AudioSender>().start(any(), any()) } answers { starts.countDown() }
+        val controller = Robolectric.buildActivity(AudioActivity::class.java).setup()
+        val activity = controller.get()
+        val view = ToggleButton(activity)
+        activity.onAudioReceiverClick(view)
+        activity.onAudioSenderClick(view)
+        val receiver = field(activity, "audioReceiver") as AudioReceiver
+        val sender = field(activity, "audioSender") as AudioSender
+        activity.onAudioReceiverClick(view)
+        activity.onAudioSenderClick(view)
+        assertSame(receiver, field(activity, "audioReceiver"))
+        assertSame(sender, field(activity, "audioSender"))
+        runBlocking {
+            receiver.stopServer()
+            sender.stop()
+        }
+        activity.onAudioReceiverClick(view)
+        activity.onAudioSenderClick(view)
+        assertTrue(starts.await(3, TimeUnit.SECONDS))
+        assertFalse(receiver === field(activity, "audioReceiver"))
+        assertFalse(sender === field(activity, "audioSender"))
+        controller.pause().stop().destroy()
     }
 
     @Test

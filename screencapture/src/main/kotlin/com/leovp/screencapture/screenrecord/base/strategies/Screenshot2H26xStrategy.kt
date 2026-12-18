@@ -240,20 +240,17 @@ class Screenshot2H26xStrategy internal constructor(private val builder: Screensh
         ) {
             val failed = synchronized(codecCallbackLock) {
                 if (h26xEncoder !== codec) return
-                try {
-                    deliverOutput(codec, outputBufferId, info)
-                    false
-                } catch (e: Throwable) {
-                    // This runs on MediaCodec's callback thread, where an escaping exception
-                    // would kill the process instead of reaching the recording coroutine.
-                    LogContext.log.e(TAG, "Output buffer callback failed", e)
-                    recordingFailure.compareAndSet(null, e)
+                val delivery = runCatching { deliverOutput(codec, outputBufferId, info) }
+                val returned = runCatching { codec.releaseOutputBuffer(outputBufferId, false) }
+                val failure = delivery.exceptionOrNull() ?: returned.exceptionOrNull()
+                if (failure != null) {
+                    // No exception may escape MediaCodec's callback thread. A failed buffer
+                    // return also invalidates a recording, even if this was the EOS buffer.
+                    recordingFailure.compareAndSet(null, failure)
                     isRecording = false
-                    true
-                } finally {
-                    runCatching { codec.releaseOutputBuffer(outputBufferId, false) }
-                        .onFailure { LogContext.log.e(TAG, "releaseOutputBuffer failed", it) }
+                    LogContext.log.e(TAG, "Output buffer callback failed", failure)
                 }
+                failure != null
             }
             // Release only after returning the buffer and leaving the callback lock. This also
             // covers public onInit()/onStart() callers that never created a recording job.
@@ -267,7 +264,7 @@ class Screenshot2H26xStrategy internal constructor(private val builder: Screensh
         ) {
             val outputBuffer = codec.getOutputBuffer(outputBufferId)
             if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) encoderEos.countDown()
-            // outputBuffer is ready to be processed or rendered.
+            check(outputBuffer != null || info.size == 0) { "Missing encoded output buffer" }
             outputBuffer?.let {
                 val encodedBytes = ByteArray(info.size)
                 it.get(encodedBytes)
@@ -284,13 +281,21 @@ class Screenshot2H26xStrategy internal constructor(private val builder: Screensh
                 // Written straight from this thread, while the listener is posted to another.
                 // Both see every sample; only the muxer needs them in order.
                 mp4Writer?.write(encodedBytes, flags, presentationTimeUs)
-                screenshotHandler?.post {
-                    builder.screenDataListener.onDataUpdate(
-                        encodedBytes,
-                        flags,
-                        presentationTimeUs
-                    )
+                val handler = checkNotNull(screenshotHandler)
+                val posted = handler.post {
+                    if (recordingFailure.get() != null) return@post
+                    try {
+                        builder.screenDataListener.onDataUpdate(
+                            encodedBytes,
+                            flags,
+                            presentationTimeUs
+                        )
+                    } catch (error: Throwable) {
+                        recordingFailure.compareAndSet(null, error)
+                        requestRelease()
+                    }
                 }
+                check(posted) { "Screenshot callback thread rejected output" }
             }
         }
 
@@ -327,12 +332,17 @@ class Screenshot2H26xStrategy internal constructor(private val builder: Screensh
         return mvp
     }
 
-    private fun encodeImages(bitmap: Bitmap) {
-        eglSession.render(
-            bitmap,
-            mvp,
-            elapsedNanosSince(timestampOriginNanos)
-        )
+    private fun encodeScreenshot(source: Bitmap) {
+        var frame = source
+        try {
+            if (builder.sampleSize > 1) {
+                frame = source.compressBitmap(builder.quality, builder.sampleSize)
+            }
+            eglSession.render(frame, mvp, elapsedNanosSince(timestampOriginNanos))
+        } finally {
+            if (frame !== source) frame.recycle()
+            source.recycle()
+        }
     }
 
     /**
@@ -726,19 +736,8 @@ class Screenshot2H26xStrategy internal constructor(private val builder: Screensh
                         LogContext.log.w(TAG, "Recorded activity is gone. Stop recording.")
                         break
                     }
-                    CaptureUtil.takeScreenshot(activityRef, Bitmap.Config.RGB_565)?.let {
-                        if (builder.sampleSize > 1) {
-                            val compressedBitmap = it.compressBitmap(
-                                builder.quality,
-                                builder.sampleSize
-                            )
-                            encodeImages(compressedBitmap)
-                            compressedBitmap.recycle()
-                        } else {
-                            encodeImages(it)
-                        }
-                        it.recycle()
-                    }
+                    CaptureUtil.takeScreenshot(activityRef, Bitmap.Config.RGB_565)
+                        ?.let(::encodeScreenshot)
                     // Paced against a moving deadline, not by sleeping a fixed amount after the
                     // work: a fixed sleep adds the cost of each capture to every period, which
                     // puts the real rate permanently below the requested one.
@@ -852,12 +851,12 @@ class Screenshot2H26xStrategy internal constructor(private val builder: Screensh
      * infer the end of the stream from the transport closing. Must run before the encoder is
      * detached, otherwise the callback that opens [encoderEos] returns early.
      */
-    private fun drainEncoder() {
-        val encoder = synchronized(codecCallbackLock) { h26xEncoder } ?: return
+    private fun drainEncoder(): Boolean {
+        val encoder = synchronized(codecCallbackLock) { h26xEncoder } ?: return false
         runCatching { encoder.signalEndOfInputStream() }
             .onFailure {
                 LogContext.log.w(TAG, "signalEndOfInputStream failed", it)
-                return
+                return false
             }
         val drained = runCatching {
             encoderEos.await(ENCODER_EOS_TIMEOUT_MS, TimeUnit.MILLISECONDS)
@@ -865,6 +864,7 @@ class Screenshot2H26xStrategy internal constructor(private val builder: Screensh
         if (!drained) {
             LogContext.log.w(TAG, "Encoder did not emit EOS within ${ENCODER_EOS_TIMEOUT_MS}ms")
         }
+        return drained
     }
 
     private fun initHandler() {
@@ -987,7 +987,7 @@ class Screenshot2H26xStrategy internal constructor(private val builder: Screensh
     private fun releaseOwnedResources(stopEncoder: Boolean) {
         // Acquiring the callback lock waits for an in-flight callback. Detaching under the same
         // lock makes every later callback return before touching the encoder.
-        if (stopEncoder) drainEncoder()
+        var cleanShutdown = stopEncoder && drainEncoder()
         // One block, so the encoder and the writer disappear together and there is no state in
         // which one is detached and the other is not. Assigning these vals from inside is legal:
         // kotlin.synchronized declares an EXACTLY_ONCE contract that definite assignment reads.
@@ -997,18 +997,11 @@ class Screenshot2H26xStrategy internal constructor(private val builder: Screensh
             encoder = h26xEncoder.also { h26xEncoder = null }
             writer = mp4Writer.also { mp4Writer = null }
         }
-        // Closed outside the lock: writing the index can take a while, and every later callback
-        // now returns before reaching either of these. The samples are already drained, so
-        // finishing the file before the encoder stops costs nothing.
-        try {
-            writer?.close()
-        } catch (error: Throwable) {
-            LogContext.log.e(TAG, "MP4 close failed", error)
-        }
         if (stopEncoder) {
             try {
                 encoder?.stop()
             } catch (error: Throwable) {
+                cleanShutdown = false
                 LogContext.log.e(TAG, "Encoder stop failed", error)
             }
         }
@@ -1016,15 +1009,28 @@ class Screenshot2H26xStrategy internal constructor(private val builder: Screensh
             try {
                 encoder?.release()
             } catch (error: Throwable) {
+                cleanShutdown = false
                 LogContext.log.e(TAG, "Encoder release failed", error)
             }
         }
         try {
             eglSession.release()
         } catch (error: Throwable) {
+            cleanShutdown = false
             LogContext.log.e(TAG, "EGL release failed", error)
         } finally {
-            releaseHandlerAndJoin()
+            try {
+                releaseHandlerAndJoin()
+            } catch (error: Throwable) {
+                cleanShutdown = false
+                LogContext.log.e(TAG, "Callback shutdown failed", error)
+            }
+            // Listener failures may arrive while draining the last output buffers.
+            val success = cleanShutdown &&
+                recordingFailure.get() == null &&
+                !callbackThreadAbandoned.get()
+            runCatching { writer?.close(success) }
+                .onFailure { LogContext.log.e(TAG, "MP4 close failed", it) }
             val callbackThread = codecCallbackThread
             codecCallbackThread = null
             callbackThread?.quitSafely()

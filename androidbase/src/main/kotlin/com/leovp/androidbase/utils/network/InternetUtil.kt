@@ -13,15 +13,15 @@ import kotlin.concurrent.thread
 object InternetUtil {
     private const val TAG = "InternetUtil"
 
-    fun getIpsByHost(host: String): List<String> = try {
-        val ipAddressArr: ArrayList<String> = ArrayList()
-        InetAddress.getAllByName(host.trim())
-            ?.forEach { inetAddr -> inetAddr.hostAddress?.let { addr -> ipAddressArr.add(addr) } }
-        ipAddressArr
-    } catch (e: Exception) {
-        LogContext.log.e(TAG, "getIpsByName error host=$host. Exception: $e")
-        emptyList()
-    }
+    fun getIpsByHost(host: String): List<String> = resolveHost(host, InetAddress::getAllByName)
+
+    internal fun resolveHost(host: String, lookup: (String) -> Array<InetAddress>): List<String> =
+        try {
+            lookup(host.trim()).mapNotNull { it.hostAddress }
+        } catch (e: Exception) {
+            LogContext.log.e(TAG, "getIpsByName error host=$host. Exception: $e")
+            emptyList()
+        }
 
     fun getIpsByHost(host: String, callback: (List<String>) -> Unit) {
         thread { callback(getIpsByHost(host)) }

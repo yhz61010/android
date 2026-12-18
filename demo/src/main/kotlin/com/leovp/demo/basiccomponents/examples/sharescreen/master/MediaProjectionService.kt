@@ -130,9 +130,19 @@ class MediaProjectionService : Service() {
             null
         }
 
+    // A native failure can precede onError by the time needed for GL/codec retirement.
+    internal val isSharing: Boolean
+        get() = acceptingWork &&
+            !destroyed &&
+            (screenProcessor as? ScreenRecordMediaCodecStrategy)?.isTerminated != true
+
+    @Volatile
     var screenDataUpdateListener: ScreenDataUpdateListener? = null
 
     private fun screenDataListenerFor(generation: Long) = object : ScreenDataListener {
+        // A callback already in flight may finish after the next consent is granted.
+        private val receiver = screenDataUpdateListener
+
         override fun onError(error: Throwable) {
             synchronized(lifecycleLock) {
                 if (!isCurrentCapture(generation)) return
@@ -155,7 +165,7 @@ class MediaProjectionService : Service() {
             }
             // LogContext.log.e("Data[${buffer.size}]≈${buffer.size*1.0f/1024/1024} flag=$flags")
             if (isCurrentCapture(generation)) {
-                screenDataUpdateListener?.onUpdate(data, flags, presentationTimeUs)
+                receiver?.onUpdate(data, flags, presentationTimeUs)
             }
 
             // Bitmap for screenshot
@@ -281,18 +291,16 @@ class MediaProjectionService : Service() {
         val service: MediaProjectionService get() = this@MediaProjectionService
     }
 
-    /**
-     * This method must be following `setData()` method
-     */
-    fun startScreenShare(setting: ScreenShareSetting) {
+    /** Call after [setData]. Start the server only when this capture was accepted. */
+    fun startScreenShare(setting: ScreenShareSetting): Boolean {
         synchronized(lifecycleLock) {
-            if (destroyed || cleanupQueued || screenProcessor != null) return
+            if (destroyed || cleanupQueued || screenProcessor != null) return false
             // An OEM failure to unregister must not lose the old callback or let a new session
             // overwrite its handle. Retry when the caller next starts or requests cleanup.
             runCleanupStep("previous projection callback unregister") {
                 unregisterProjectionCallback()
             }
-            if (projectionCallback != null) return
+            if (projectionCallback != null) return false
             LogContext.log.i(TAG, "startScreenShare: ${setting.toJsonString()}")
             val generation = captureGeneration.incrementAndGet()
             setDebugInfo()
@@ -337,6 +345,7 @@ class MediaProjectionService : Service() {
                 processor.onInit()
                 acceptingWork = true
                 processor.onStart()
+                return isCurrentCapture(generation)
             } catch (error: Throwable) {
                 acceptingWork = false
                 captureGeneration.incrementAndGet()
@@ -394,10 +403,13 @@ class MediaProjectionService : Service() {
     private fun requestCaptureCleanup(destroyService: Boolean = false) {
         synchronized(lifecycleLock) {
             if (destroyService) destroyed = true
+            val receiver = screenDataUpdateListener.takeIf { acceptingWork }
             acceptingWork = false
             captureGeneration.incrementAndGet()
             if (cleanupQueued) return
             cleanupQueued = true
+            // Revoke access immediately. UI teardown is dispatched by the captured session.
+            runCleanupStep("capture stop notification") { receiver?.onCaptureStopped() }
             // Keep the published owner until every step completes. Never remove older queued
             // cleanup: onDestroy joins that work and only then requests the Looper to quit.
             val cleanup = Runnable { releaseOwnedCapture() }
@@ -523,6 +535,7 @@ class MediaProjectionService : Service() {
 }
 
 interface ScreenDataUpdateListener {
+    fun onCaptureStopped()
     fun onUpdate(data: ByteArray, flags: Int, presentationTimeUs: Long)
 }
 

@@ -50,7 +50,7 @@ import com.leovp.screencapture.screenrecord.base.strategies.ScreenRecordMediaCod
 import io.netty.channel.ChannelHandler
 import io.netty.channel.ChannelHandlerContext
 import io.netty.channel.ChannelPipeline
-import io.netty.handler.codec.http.websocketx.WebSocketFrame
+import com.leovp.demo.basiccomponents.examples.readMediaFrame
 import java.net.URI
 import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -374,18 +374,8 @@ class ScreenShareClientActivity :
     class WebSocketClientHandler(private val netty: BaseNettyClient) :
         BaseClientChannelInboundHandler<Any>(netty) {
         override fun onReceivedData(ctx: ChannelHandlerContext, msg: Any) {
-            val receivedByteBuf = (msg as WebSocketFrame).content().retain()
-            // Data length
-            receivedByteBuf.readIntLE()
-            // Command ID
-            val cmdId = receivedByteBuf.readByte().toInt()
-            // Protocol version
-            receivedByteBuf.readByte()
-
-            val bodyBytes = ByteArray(receivedByteBuf.readableBytes())
-            receivedByteBuf.getBytes(6, bodyBytes)
-            receivedByteBuf.release()
-            netty.connectionListener.onReceivedData(netty, bodyBytes, cmdId)
+            val frame = readMediaFrame(msg) ?: return
+            netty.connectionListener.onReceivedData(netty, frame.payload, frame.command)
         }
 
         fun triggerIFrame(): Boolean {

@@ -26,7 +26,10 @@ import com.leovp.log.LogContext
  * borrowed; callers detach the EGL output before releasing an encoder surface. Screenshots use
  * an FBO in the same context and never disconnect the producer or stop the encoder.
  */
-internal class ProjectionEglSession(private val onFailure: (Throwable) -> Unit) {
+internal class ProjectionEglSession(
+    private val queuedForDelivery: () -> Int = { 0 },
+    private val onFailure: (Throwable) -> Unit,
+) {
     private val thread by lazy { HandlerThread("projection-egl").apply { start() } }
     private val handler by lazy { Handler(thread.looper) }
     private val closed = AtomicBoolean(false)
@@ -45,6 +48,7 @@ internal class ProjectionEglSession(private val onFailure: (Throwable) -> Unit) 
     private var height = 0
     private var recording = false
     private var hasFrame = false
+    private var pendingFrame = false
     private val transform = FloatArray(16)
     private val screenshots = ArrayDeque<Screenshot>()
     private val vertices = ByteBuffer.allocateDirect(VERTICES.size * Float.SIZE_BYTES)
@@ -68,8 +72,13 @@ internal class ProjectionEglSession(private val onFailure: (Throwable) -> Unit) 
     }
 
     fun setRecording(enabled: Boolean) = call {
-        recording = enabled
-        if (!enabled) clearScreenshots()
+        recording = enabled && !failed.get()
+        if (!recording) {
+            clearScreenshots()
+        } else if (pendingFrame) {
+            // A static projection may not send another callback after the encoder starts.
+            submitFrame()
+        }
     }
 
     fun detachOutput() = call {
@@ -90,6 +99,7 @@ internal class ProjectionEglSession(private val onFailure: (Throwable) -> Unit) 
         // Invalidate the cached frame until another texture update arrives. The producer
         // may still have an older frame in flight while its display is being resized.
         hasFrame = false
+        pendingFrame = false
         clearScreenshots()
     }
 
@@ -98,7 +108,9 @@ internal class ProjectionEglSession(private val onFailure: (Throwable) -> Unit) 
         check(!closed.get() && !failed.get()) { "Projection EGL session has ended" }
         while (true) {
             val pending = pendingScreenshotCount.get()
-            check(pending < MAX_PENDING_SCREENSHOTS) { "Too many pending screenshots" }
+            check(pending + queuedForDelivery() < MAX_PENDING_SCREENSHOTS) {
+                "Too many pending screenshots"
+            }
             if (pendingScreenshotCount.compareAndSet(pending, pending + 1)) break
         }
         if (!handler.post {
@@ -124,16 +136,21 @@ internal class ProjectionEglSession(private val onFailure: (Throwable) -> Unit) 
             if (closed.get() || failed.get()) return
             source.getTransformMatrix(transform)
             hasFrame = true
-            if (recording) {
-                makeCurrent(output)
-                draw(width, height)
-                check(EGLExt.eglPresentationTimeANDROID(display, output, source.timestamp))
-                check(EGL14.eglSwapBuffers(display, output))
-                deliverScreenshots()
-            }
+            pendingFrame = true
+            if (recording) submitFrame()
         } catch (error: Throwable) {
             fail(error)
         }
+    }
+
+    private fun submitFrame() {
+        makeCurrent(output)
+        draw(width, height)
+        val timestamp = checkNotNull(texture).timestamp
+        check(EGLExt.eglPresentationTimeANDROID(display, output, timestamp))
+        check(EGL14.eglSwapBuffers(display, output))
+        pendingFrame = false
+        deliverScreenshots()
     }
 
     private fun fail(error: Throwable) {
@@ -152,7 +169,6 @@ internal class ProjectionEglSession(private val onFailure: (Throwable) -> Unit) 
     private fun deliverScreenshots() {
         while (screenshots.isNotEmpty()) {
             val request = screenshots.removeFirst()
-            pendingScreenshotCount.decrementAndGet()
             var bitmap: Bitmap? = null
             try {
                 bitmap = readBitmap(request.width, request.height)
@@ -165,6 +181,8 @@ internal class ProjectionEglSession(private val onFailure: (Throwable) -> Unit) 
             } catch (error: Throwable) {
                 fail(error)
             } finally {
+                // Keep the slot until the bitmap is either recycled or in the delivery queue.
+                pendingScreenshotCount.decrementAndGet()
                 bitmap?.recycle()
             }
         }

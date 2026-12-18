@@ -120,7 +120,7 @@ class AudioActivity : BaseDemonstrationActivity<ActivityAudioBinding>(R.layout.a
                 }
             }
 
-        binding.tvIp.text = NetworkUtil.getIp()[0]
+        binding.tvIp.text = NetworkUtil.getIp().firstOrNull().orEmpty()
 
         binding.btnRecordPcm.setOnCheckedChangeListener { _, isChecked ->
             if (isChecked) record(AudioType.PCM) else stopRecording(AudioType.PCM)
@@ -500,14 +500,13 @@ class AudioActivity : BaseDemonstrationActivity<ActivityAudioBinding>(R.layout.a
     }
 
     override fun onStop() {
-        // Detach first, like the four cleanups below: the gates are one-shot, so a second
-        // onStop() would only re-report the stored result.
-        val receiver = audioReceiver
-        val sender = audioSender
-        audioReceiver = null
-        audioSender = null
-        launchCleanup("Stop audio receiver") { receiver?.stopServer() }
-        launchCleanup("Stop audio sender") { sender?.stop() }
+        // Keep each role occupied until its asynchronous teardown has actually finished.
+        audioReceiver?.takeUnless { it.isStopped }?.let { receiver ->
+            launchCleanup("Stop audio receiver") { receiver.stopServer() }
+        }
+        audioSender?.takeUnless { it.isStopped }?.let { sender ->
+            launchCleanup("Stop audio sender") { sender.stop() }
+        }
         stopAllRecording()
         stopPcmPlayback()
         stopAacPlayback()
@@ -535,14 +534,36 @@ class AudioActivity : BaseDemonstrationActivity<ActivityAudioBinding>(R.layout.a
     }
 
     fun onAudioSenderClick(@Suppress("UNUSED_PARAMETER") view: View) {
-        val uri = URI.create(binding.etAudioReceiverIp.text.toString())
-        LogContext.log.w(TAG, "Send to $uri")
-        audioSender = AudioSender()
-        ioScope.launch { audioSender?.start(this@AudioActivity, uri) }
+        if (audioSender?.isStopped == false) return
+        val uri = try {
+            URI.create(binding.etAudioReceiverIp.text.toString())
+        } catch (error: IllegalArgumentException) {
+            LogContext.log.e(TAG, "Invalid audio receiver address", error)
+            return
+        }
+        val sender = AudioSender()
+        audioSender = sender
+        ioScope.launch {
+            try {
+                sender.start(this@AudioActivity, uri)
+            } catch (error: Throwable) {
+                sender.stop()
+                throw error
+            }
+        }
     }
 
     fun onAudioReceiverClick(@Suppress("UNUSED_PARAMETER") view: View) {
-        audioReceiver = AudioReceiver()
-        ioScope.launch { audioReceiver?.startServer(this@AudioActivity) }
+        if (audioReceiver?.isStopped == false) return
+        val receiver = AudioReceiver()
+        audioReceiver = receiver
+        ioScope.launch {
+            try {
+                receiver.startServer(this@AudioActivity)
+            } catch (error: Throwable) {
+                receiver.stopServer()
+                throw error
+            }
+        }
     }
 }

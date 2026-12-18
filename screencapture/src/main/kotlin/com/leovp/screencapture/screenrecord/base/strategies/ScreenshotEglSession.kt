@@ -116,8 +116,12 @@ internal class ScreenshotEglSession(private val width: Int, private val height: 
     fun render(bitmap: Bitmap, mvp: FloatArray, presentationTimeNanos: Long) {
         checkNotNull(renderer) { "EGL session has not been initialized" }
             .draw(width, height, bitmap, mvp)
-        EGLExt.eglPresentationTimeANDROID(display, windowSurface, presentationTimeNanos)
-        EGL14.eglSwapBuffers(display, windowSurface)
+        check(EGLExt.eglPresentationTimeANDROID(display, windowSurface, presentationTimeNanos)) {
+            "eglPresentationTimeANDROID failed: ${EGL14.eglGetError()}"
+        }
+        check(EGL14.eglSwapBuffers(display, windowSurface)) {
+            "eglSwapBuffers failed: ${EGL14.eglGetError()}"
+        }
     }
 
     fun release() {

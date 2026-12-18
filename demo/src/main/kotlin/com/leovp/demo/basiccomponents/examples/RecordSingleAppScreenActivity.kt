@@ -389,8 +389,7 @@ class RecordSingleAppScreenActivity :
             val output = videoH26xOsForDebug ?: return
             videoH26xOsForDebug = null
             runCatching {
-                output.flush()
-                output.close()
+                output.use { it.flush() }
             }.onFailure { LogContext.log.e(ITAG, "Close screen recording output failed", it) }
         }
     }

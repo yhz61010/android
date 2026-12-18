@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.AudioAttributes
 import com.leovp.audio.base.AndroidFileAudioOutput
 import com.leovp.audio.base.FileAudioOutput
+import com.leovp.audio.base.writeFully
 import com.leovp.audio.base.bean.AudioDecoderInfo
 import com.leovp.audio.base.iters.IDecodeCallback
 import com.leovp.audio.base.runCatchingPreservingCancellation
@@ -332,17 +333,11 @@ class OpusFilePlayer internal constructor(
             while (true) {
                 currentCoroutineContext().ensureActive()
                 val pcmData = queue.poll(100, TimeUnit.MILLISECONDS) ?: continue
-                val writtenBytes = audioOutput.write(pcmData)
-                check(writtenBytes >= 0) { "AudioTrack write failed with code $writtenBytes" }
-                // A zero-length write means the track is not playing or the write was swallowed.
-                // Counting it as consumed would drain the queue at full speed, keep the stall
-                // detector satisfied and end the session through the success callback with
-                // nothing ever played, which is far harder to diagnose than a reported failure.
-                check(writtenBytes > 0 || pcmData.isEmpty()) {
-                    "AudioTrack accepted no data; the track is no longer playing"
-                }
+                val frameBytes = pcmFrameBytes()
+                if (!audioOutput.writeFully(pcmData, frameBytes) { terminalStarted.get() }) return
+                // Publish the final frame count before the drain observer sees a consumed chunk.
+                writtenAudioFrames.addAndGet((pcmData.size / frameBytes).toLong())
                 consumedPcmCount.incrementAndGet()
-                writtenAudioFrames.addAndGet((writtenBytes / pcmFrameBytes()).toLong())
             }
         } catch (e: CancellationException) {
             throw e

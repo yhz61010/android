@@ -39,7 +39,9 @@ class Screenshot2H26xBuilder(
 
     /**
      * Where to write an MP4 alongside the stream handed to [ScreenDataListener], or null to write
-     * no MP4. The listener's stream is never replaced or altered.
+     * no MP4. The listener's stream is never replaced or altered. The destination is
+     * replaced only after a successful drain, muxer stop and release. Its directory must
+     * allow creation and renaming of a temporary file.
      */
     var mp4OutputFile: File? = null
         private set
@@ -57,14 +59,24 @@ class Screenshot2H26xBuilder(
     /** @see mp4OutputFile */
     fun setMp4OutputFile(file: File?) = apply { this.mp4OutputFile = file }
 
+    /** Each recorder owns its settings. Codec fallback applies only to this build. */
     fun build(): Screenshot2H26xStrategy {
-        fallBackToAvcIfMuxerCannotCarryHevc()
+        val config = Screenshot2H26xBuilder(width, height, dpi, screenDataListener)
+            .setEncodeType(encodeType)
+            .setFps(fps)
+            .setQuality(quality)
+            .setSampleSize(sampleSize)
+            .setBitrate(bitrate)
+            .setBitrateMode(bitrateMode)
+            .setIFrameInterval(iFrameInterval)
+            .setMp4OutputFile(mp4OutputFile)
+        config.fallBackToAvcIfMuxerCannotCarryHevc()
         LogContext.log.w(
             TAG,
-            "encodeType=$encodeType width=$width height=$height dpi=$dpi fps=$fps " +
+            "encodeType=${config.encodeType} width=$width height=$height dpi=$dpi fps=$fps " +
                 "sampleSize=$sampleSize mp4OutputFile=${mp4OutputFile?.name}"
         )
-        return Screenshot2H26xStrategy(this)
+        return Screenshot2H26xStrategy(config)
     }
 
     /**

@@ -20,6 +20,7 @@ import android.view.View
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.Keep
+import androidx.core.app.ServiceCompat
 import androidx.core.net.toUri
 import com.leovp.android.exts.canDrawOverlays
 import com.leovp.android.exts.densityDpi
@@ -52,7 +53,8 @@ import io.netty.channel.Channel
 import io.netty.channel.ChannelHandler
 import io.netty.channel.ChannelHandlerContext
 import io.netty.channel.ChannelPipeline
-import io.netty.handler.codec.http.websocketx.WebSocketFrame
+import com.leovp.demo.basiccomponents.examples.readMediaFrame
+import io.netty.handler.codec.http.websocketx.WebSocketServerProtocolHandler
 import java.util.Timer
 import java.util.TimerTask
 import java.util.concurrent.atomic.AtomicBoolean
@@ -60,7 +62,11 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.greenrobot.eventbus.EventBus
 
 class ScreenShareMasterActivity :
@@ -89,6 +95,11 @@ class ScreenShareMasterActivity :
     private var fingerPaintView: FingerPaintView? = null
 
     private val cs = CoroutineScope(Dispatchers.IO)
+    private val serverMutex = Mutex()
+    private var serverJob: Job? = null
+    private var session: ScreenShareSession? = null
+    private var clientScreenInfo: Size? = null
+    private var userPath = mutableListOf<Pair<Path, Paint>>()
 
     private var lastScreenRotation = 0
     private var testTimer: Timer? = null
@@ -111,41 +122,16 @@ class ScreenShareMasterActivity :
             bound = true
             val connectedService = (service as MediaProjectionService.CustomBinder).service
             if (mediaProjectService !== connectedService) {
-                mediaProjectService?.screenDataUpdateListener = null
+                endShare()
+                mediaProjectService = connectedService
             }
-            mediaProjectService = connectedService
             connectedService.outputH26xFile = true
-            connectedService.screenDataUpdateListener = object : ScreenDataUpdateListener {
-                @SuppressLint("SetTextI18n")
-                override fun onUpdate(data: ByteArray, flags: Int, presentationTimeUs: Long) {
-                    if (destroyed.get() || mediaProjectService !== connectedService) return
-                    LogContext.log.d(
-                        tag,
-                        "onUpdate[${data.size}] flags=$flags " +
-                            "presentationTimeUs=$presentationTimeUs"
-                    )
-                    if (clientChannel != null) {
-                        runOnUiThread {
-                            if (!destroyed.get() && mediaProjectService === connectedService) {
-                                binding.txtInfo.text =
-                                    "flags=$flags Data length=${data.size} " +
-                                    "presentationTimeUs=$presentationTimeUs"
-                            }
-                        }
-                        runCatching {
-                            clientChannel?.let { ch ->
-                                webSocketServerHandler.sendVideoData(ch, CMD_GRAPHIC_DATA, data)
-                            }
-                        }.onFailure { e -> e.printStackTrace() }
-                    }
-                }
-            }
         } // ServiceConnection
 
         override fun onServiceDisconnected(name: ComponentName?) {
             LogContext.log.w(ITAG, "===== onServiceDisconnected($name) =====")
             bound = false
-            mediaProjectService?.screenDataUpdateListener = null
+            endShare()
             mediaProjectService = null
         }
     }
@@ -161,12 +147,14 @@ class ScreenShareMasterActivity :
             registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
                 if (result.resultCode == RESULT_OK) {
                     LogContext.log.w(ITAG, "Prepare to record...")
+                    if (session != null) return@registerForActivityResult
                     val owner = mediaProjectService
                     if (destroyed.get() || !bindingRequested || !bound || owner == null) {
                         LogContext.log.w(
                             ITAG,
                             "Ignore capture consent without a bound service owner."
                         )
+                        binding.toggleButton.isChecked = false
                         return@registerForActivityResult
                     }
                     val captureData = result.data
@@ -181,38 +169,23 @@ class ScreenShareMasterActivity :
                     } else {
                         startService(startIntent)
                     } != null
-                    if (!serviceStarted) return@registerForActivityResult
+                    if (!serviceStarted) {
+                        binding.toggleButton.isChecked = false
+                        return@registerForActivityResult
+                    }
                     try {
                         owner.startForegroundNotification()
+                        startShare(owner, result.resultCode, captureData)
                     } catch (error: Throwable) {
-                        serviceStarted = false
                         try {
-                            stopService(startIntent)
+                            endShare()
                         } catch (stopFailure: Throwable) {
                             if (stopFailure !== error) error.addSuppressed(stopFailure)
                         }
                         throw error
                     }
-                    startServer()
-                    owner.setData(result.resultCode, captureData)
-                    val screenInfo = screenAvailableResolution
-                    val setting = ScreenShareSetting(
-                        // Round the value to the nearest multiple of 16.
-                        (screenInfo.width * 0.8F + 8).toInt() and 0xF.inv(),
-                        // Round the value to the nearest multiple of 16.
-                        (screenInfo.height * 0.8F + 8).toInt() and 0xF.inv(),
-                        densityDpi
-                    )
-                    setting.fps = 30F
-                    setting.bitrate = screenInfo.width * screenInfo.height * 2
-                    // setting.bitrate = setting.width * setting.height
-                    // !!! Attention !!!
-                    // In XiaoMi 10(Android 10), If you set BITRATE_MODE_CQ, the MediaCodec
-                    // configure will be crashed.
-                    // setting.bitrateMode = MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
-                    // setting.iFrameInterval = 3
-                    owner.startScreenShare(setting)
                 } else {
+                    binding.toggleButton.isChecked = false
                     LogContext.log.w(ITAG, "Permission denied!")
                     toast("Permission denied!", error = true)
                 }
@@ -224,7 +197,7 @@ class ScreenShareMasterActivity :
         // Binding alone is safe while the user waits or declines screen-capture consent.
         bindingRequested = bindService(serviceIntentRef, serviceConn, BIND_AUTO_CREATE)
 
-        binding.txtInfo.text = NetworkUtil.getIp()[0]
+        binding.txtInfo.text = NetworkUtil.getIp().firstOrNull().orEmpty()
 
         binding.toggleButton.setOnCheckedChangeListener { _, isChecked ->
             if (isChecked) {
@@ -233,9 +206,7 @@ class ScreenShareMasterActivity :
                 val captureIntent = mediaProjectionManager.createScreenCaptureIntent()
                 activityResultLauncher.launch(captureIntent)
             } else {
-                FloatView.removeAll()
-                stopServer()
-                mediaProjectService?.stopScreenShare()
+                endShare()
             }
         }
 
@@ -245,22 +216,22 @@ class ScreenShareMasterActivity :
             startManageDrawOverlaysPermission()
         }
 
+        lastScreenRotation = screenSurfaceRotation
         val generation = rotationGeneration.get()
         testTimerTask = object : TimerTask() {
-            @SuppressLint("NewApi")
             override fun run() {
                 if (destroyed.get() || generation != rotationGeneration.get()) return
-                runCatching {
-                    val currentScreenRotation = screenSurfaceRotation
-                    // LogContext.log.e("currentScreenRotation=$currentScreenRotation
-                    // lastScreenRotation=$lastScreenRotation")
-                    if (currentScreenRotation != lastScreenRotation) {
-                        lastScreenRotation = currentScreenRotation
-                        runOnUiThread {
-                            if (!destroyed.get() && generation == rotationGeneration.get()) {
-                                mediaProjectService?.changeOrientation()
-                            }
-                        }
+                runOnUiThread {
+                    if (destroyed.get() || generation != rotationGeneration.get()) {
+                        return@runOnUiThread
+                    }
+                    val rotation = screenSurfaceRotation
+                    val previous = lastScreenRotation
+                    lastScreenRotation = rotation
+                    // Only quarter turns change the encoder's width and height.
+                    if ((rotation xor previous) and 1 != 0) {
+                        currentRealResolution = screenRealResolution
+                        mediaProjectService?.changeOrientation()
                     }
                 }
             }
@@ -320,20 +291,13 @@ class ScreenShareMasterActivity :
         testTimer = null
         LogContext.log.w(ITAG, "onDestroy(bound=$bound)")
         FloatView.removeAll(immediately = true)
-        stopServer()
-        mediaProjectService?.let { service ->
-            service.screenDataUpdateListener = null
-            service.onReleaseScreenShare()
-        }
+        endShare()
+        cs.cancel()
         mediaProjectService = null
         if (bindingRequested) {
             bindingRequested = false
             bound = false
             unbindService(serviceConn)
-        }
-        if (serviceStarted) {
-            serviceStarted = false
-            serviceIntent?.let { stopService(it) }
         }
         serviceIntent = null
         super.onDestroy()
@@ -341,10 +305,78 @@ class ScreenShareMasterActivity :
 
     // =========================================
 
-    private lateinit var webSocketServer: WebSocketServer
-    private lateinit var webSocketServerHandler: WebSocketServerHandler
+    @SuppressLint("SetTextI18n")
+    private fun startShare(owner: MediaProjectionService, resultCode: Int, data: Intent) {
+        owner.setData(resultCode, data)
+        lastScreenRotation = screenSurfaceRotation
+        currentRealResolution = screenRealResolution
+        val screenInfo = screenAvailableResolution
+        val setting = ScreenShareSetting(
+            (screenInfo.width * 0.8F + 8).toInt() and 0xF.inv(),
+            (screenInfo.height * 0.8F + 8).toInt() and 0xF.inv(),
+            densityDpi
+        ).apply {
+            fps = 30F
+            bitrate = screenInfo.width * screenInfo.height * 2
+        }
+        val current = ScreenShareSession(
+            owner,
+            onCommand = ::handleCommand,
+            onProgress = { size, flags, pts ->
+                binding.txtInfo.text = "flags=$flags Data length=$size presentationTimeUs=$pts"
+            },
+            onEnd = { if (session === it) endShare() }
+        )
+        session = current
+        owner.screenDataUpdateListener = current
+        if (!owner.startScreenShare(setting)) {
+            endShare()
+            return
+        }
+        if (canDrawOverlays) {
+            if (!FloatView.default().exist()) createFloatView()
+            FloatView.default().show()
+        }
+        serverJob = cs.launch {
+            try {
+                // A replacement cannot bind until the previous server has stopped.
+                serverMutex.withLock { current.serve() }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                LogContext.log.e(ITAG, "Screen sharing server failed", error)
+                current.onCaptureStopped()
+            }
+        }
+    }
 
-    private var clientChannel: Channel? = null
+    private fun endShare() {
+        if (session == null && !serviceStarted) return
+        val ending = session
+        session = null
+        ending?.onCaptureStopped()
+        serverJob?.cancel()
+        serverJob = null
+        clientScreenInfo = null
+        userPath.clear()
+        val owner = mediaProjectService
+        owner?.screenDataUpdateListener = null
+        if (ending != null) owner?.stopScreenShare()
+        if (serviceStarted) {
+            serviceStarted = false
+            try {
+                if (owner != null) {
+                    ServiceCompat.stopForeground(owner, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                }
+            } finally {
+                serviceIntent?.let { stopService(it) }
+            }
+        }
+        if (!destroyed.get()) {
+            binding.toggleButton.isChecked = false
+            FloatView.removeAll()
+        }
+    }
 
     class WebSocketServer(port: Int, connectionListener: ServerConnectListener<BaseNettyServer>) :
         BaseNettyServer(
@@ -360,37 +392,21 @@ class ScreenShareMasterActivity :
     }
 
     @ChannelHandler.Sharable
-    class WebSocketServerHandler(private val netty: BaseNettyServer) :
-        BaseServerChannelInboundHandler<Any>(netty) {
-        override fun onReceivedData(ctx: ChannelHandlerContext, msg: Any) {
-            //            val receivedString: String?
-            //            val frame = msg as WebSocketFrame
-            //            receivedString = when (frame) {
-            //                is TextWebSocketFrame -> frame.text()
-            // is PongWebSocketFrame -> frame.content().toString(Charset.forName("UTF-8"))
-            //                else -> null
-            //            }
-            // netty.connectionListener.onReceivedData(netty, ctx.channel(), receivedString)
-
-            val receivedByteBuf = (msg as WebSocketFrame).content().retain()
-            // Data Length
-            receivedByteBuf.readIntLE()
-            // Command ID
-            receivedByteBuf.readByte()
-            // Protocol version
-            receivedByteBuf.readByte()
-
-            runCatching {
-                val bodyBytes = ByteArray(receivedByteBuf.readableBytes())
-                receivedByteBuf.getBytes(6, bodyBytes)
-                receivedByteBuf.release()
-
-                netty.connectionListener.onReceivedData(
-                    netty,
-                    ctx.channel(),
-                    bodyBytes.decodeToString()
-                )
+    class WebSocketServerHandler(
+        private val netty: BaseNettyServer,
+        private val onHandshake: (Channel, (Channel, Int, ByteArray) -> Boolean) -> Unit,
+    ) : BaseServerChannelInboundHandler<Any>(netty) {
+        override fun userEventTriggered(ctx: ChannelHandlerContext, evt: Any?) {
+            if (evt is WebSocketServerProtocolHandler.HandshakeComplete) {
+                onHandshake(ctx.channel(), ::sendVideoData)
             }
+            super.userEventTriggered(ctx, evt)
+        }
+
+        override fun onReceivedData(ctx: ChannelHandlerContext, msg: Any) {
+            val frame = readMediaFrame(msg) ?: return
+            val command = frame.payload.decodeToString()
+            netty.connectionListener.onReceivedData(netty, ctx.channel(), command)
         }
 
         fun sendVideoData(clientChannel: Channel, cmdId: Int, data: ByteArray): Boolean {
@@ -413,162 +429,78 @@ class ScreenShareMasterActivity :
         }
     }
 
-    private val connectionListener = object : ServerConnectListener<BaseNettyServer> {
-        override fun onStarted(netty: BaseNettyServer) {
-            LogContext.log.i(ITAG, "onStarted")
-        }
-
-        override fun onStopped() {
-            LogContext.log.i(ITAG, "onStop")
-        }
-
-        override fun onClientConnected(netty: BaseNettyServer, clientChannel: Channel) {
-            LogContext.log.w(ITAG, "onClientConnected: ${clientChannel.remoteAddress()}")
-            cs.launch {
-                mediaProjectService?.triggerIFrame()
-                webSocketServerHandler.sendVideoData(
-                    clientChannel,
-                    CMD_GRAPHIC_CSD,
-                    mediaProjectService?.vpsSpsPps!!
-                )
-                this@ScreenShareMasterActivity.clientChannel = clientChannel
-            }
-        }
-
-        var clientScreenInfo: Size? = null
-        var userPath: MutableList<Pair<Path, Paint>> = mutableListOf()
-        override fun onReceivedData(
-            netty: BaseNettyServer,
-            clientChannel: Channel,
-            data: Any?,
-            action: Int,
-        ) {
-            LogContext.log.i(ITAG, "onReceivedData from ${clientChannel.remoteAddress()}: $data")
-            cs.launch {
-                val stringData = data as String
-                val cmdBean: ScreenShareClientActivity.CmdBean = stringData.toObject()!!
-                when (cmdBean.cmdId) {
-                    CMD_TOUCH_EVENT -> {
-                        val touchBean = cmdBean.touchBean!!
-                        touchBean.x *=
-                            currentRealResolution.width / clientScreenInfo!!.width.toFloat()
-                        touchBean.y *=
-                            currentRealResolution.height / clientScreenInfo!!.height.toFloat()
-                        EventBus.getDefault().post(touchBean)
-                    }
-
-                    CMD_TOUCH_DRAG -> EventBus.getDefault().post(cmdBean.touchBean!!)
-                    CMD_TOUCH_BACK -> AccessibilityUtil.clickBackKey()
-                    CMD_TOUCH_HOME -> AccessibilityUtil.clickHomeKey()
-                    CMD_TOUCH_RECENT -> AccessibilityUtil.clickRecentKey()
-                    CMD_TRIGGER_I_FRAME -> mediaProjectService?.triggerIFrame()
-                    CMD_DEVICE_SCREEN_INFO -> clientScreenInfo = cmdBean.deviceInfo
-                    CMD_PAINT_EVENT -> {
-                        val paintBean = cmdBean.paintBean!!
-                        val pathPaint = Paint().apply {
-                            isAntiAlias = true
-                            isDither = true
-                            color = paintBean.paintColor
-                            style = paintBean.paintStyle
-                            strokeJoin = Paint.Join.ROUND
-                            strokeCap = Paint.Cap.ROUND
-                            strokeWidth = paintBean.strokeWidth
-                        }
-
-                        withContext(Dispatchers.Main) {
-                            val calX =
-                                currentRealResolution.width / clientScreenInfo!!.width.toFloat() *
-                                    paintBean.x
-                            val calY =
-                                currentRealResolution.height / clientScreenInfo!!.height.toFloat() *
-                                    paintBean.y
-                            when (paintBean.touchType) {
-                                ScreenShareClientActivity.TouchType.DOWN -> userPath.add(
-                                    Path().also {
-                                        it.moveTo(calX, calY)
-                                    } to Paint(pathPaint)
-                                )
-
-                                ScreenShareClientActivity.TouchType.MOVE -> userPath.lastOrNull()
-                                    ?.first
-                                    ?.lineTo(
-                                        calX,
-                                        calY
-                                    )
-
-                                ScreenShareClientActivity.TouchType.UP -> userPath.lastOrNull()
-                                    ?.first
-                                    ?.lineTo(
-                                        calX,
-                                        calY
-                                    )
-
-                                ScreenShareClientActivity.TouchType.CLEAR -> {
-                                    userPath.clear()
-                                    fingerPaintView?.clear()
-                                    return@withContext
-                                }
-
-                                ScreenShareClientActivity.TouchType.UNDO -> {
-                                    fingerPaintView?.undo()
-                                    userPath = fingerPaintView?.getPaths()?.toMutableList()
-                                        ?: mutableListOf()
-                                    return@withContext
-                                }
-
-                                else -> throw IllegalArgumentException(
-                                    "Unknown touch type[${paintBean.touchType}]"
-                                )
-                            }
-                            fingerPaintView?.drawUserPath(userPath)
-                        }
-                    }
+    private fun handleCommand(data: String) {
+        val command = data.toObject<ScreenShareClientActivity.CmdBean>() ?: return
+        try {
+            when (command.cmdId) {
+                CMD_TOUCH_EVENT -> {
+                    val info = clientScreenInfo ?: return
+                    val touch = command.touchBean ?: return
+                    touch.x *= currentRealResolution.width / info.width.toFloat()
+                    touch.y *= currentRealResolution.height / info.height.toFloat()
+                    EventBus.getDefault().post(touch)
                 }
+
+                CMD_TOUCH_DRAG -> command.touchBean?.let { EventBus.getDefault().post(it) }
+                CMD_TOUCH_BACK -> AccessibilityUtil.clickBackKey()
+                CMD_TOUCH_HOME -> AccessibilityUtil.clickHomeKey()
+                CMD_TOUCH_RECENT -> AccessibilityUtil.clickRecentKey()
+                CMD_TRIGGER_I_FRAME -> mediaProjectService?.triggerIFrame()
+                CMD_DEVICE_SCREEN_INFO -> clientScreenInfo = command.deviceInfo?.takeIf {
+                    it.width > 0 && it.height > 0
+                }
+                CMD_PAINT_EVENT -> command.paintBean?.let(::handlePaint)
             }
-        }
-
-        override fun onClientDisconnected(netty: BaseNettyServer, clientChannel: Channel) {
-            LogContext.log.w(ITAG, "onClientDisconnected: ${clientChannel.remoteAddress()}")
-            lostClientDisconnection()
-        }
-
-        override fun onStartFailed(netty: BaseNettyServer, code: Int, msg: String?) {
-            LogContext.log.w(ITAG, "onFailed code: $code message: $msg")
-            lostClientDisconnection()
-        }
-
-        private fun lostClientDisconnection() {
-            this@ScreenShareMasterActivity.clientChannel = null
-            runOnUiThread {
-                binding.toggleButton.isChecked = false
-                FloatView.removeAll()
-            }
-            stopServer()
+        } catch (error: Exception) {
+            LogContext.log.e(ITAG, "Invalid screen sharing command", error)
         }
     }
 
-    private fun startServer() {
-        FloatView.default().show()
-        cs.launch {
-            webSocketServer = WebSocketServer(10086, connectionListener)
-            webSocketServerHandler = WebSocketServerHandler(webSocketServer)
-            webSocketServer.initHandler(webSocketServerHandler)
-            webSocketServer.startServer()
-        }
-    }
+    private fun handlePaint(paint: ScreenShareClientActivity.PaintBean) {
+        val info = clientScreenInfo ?: return
+        val x = currentRealResolution.width / info.width.toFloat() * paint.x
+        val y = currentRealResolution.height / info.height.toFloat() * paint.y
+        when (paint.touchType) {
+            ScreenShareClientActivity.TouchType.DOWN -> {
+                val brush = Paint().apply {
+                    isAntiAlias = true
+                    isDither = true
+                    color = paint.paintColor
+                    style = paint.paintStyle
+                    strokeJoin = Paint.Join.ROUND
+                    strokeCap = Paint.Cap.ROUND
+                    strokeWidth = paint.strokeWidth
+                }
+                userPath.add(Path().apply { moveTo(x, y) } to brush)
+            }
 
-    private fun stopServer() {
-        clientChannel = null
-        cs.launch { if (::webSocketServer.isInitialized) webSocketServer.stopServer() }
+            ScreenShareClientActivity.TouchType.MOVE,
+            ScreenShareClientActivity.TouchType.UP -> userPath.lastOrNull()?.first?.lineTo(x, y)
+
+            ScreenShareClientActivity.TouchType.CLEAR -> {
+                userPath.clear()
+                fingerPaintView?.clear()
+                return
+            }
+
+            ScreenShareClientActivity.TouchType.UNDO -> {
+                fingerPaintView?.undo()
+                userPath = fingerPaintView?.getPaths()?.toMutableList() ?: mutableListOf()
+                return
+            }
+
+            else -> return
+        }
+        fingerPaintView?.drawUserPath(userPath)
     }
 
     fun onScreenshotClick(@Suppress("unused") view: View) {
         if (destroyed.get()) return
-        val generation = rotationGeneration.get()
+        val current = session ?: return
         LogContext.log.w(tag, "Click Screenshot button.")
         toast("Prepare to take screenshot in 3s...")
         Handler(Looper.getMainLooper()).postDelayed({
-            if (!destroyed.get() && generation == rotationGeneration.get()) {
+            if (!destroyed.get() && current === session) {
                 mediaProjectService?.takeScreenshot(screenWidth, screenRealHeight)
             }
         }, 3000)

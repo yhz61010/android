@@ -66,6 +66,10 @@ class ScreenRecordMediaCodecStrategy private constructor(private val builder: Bu
     private val failureNotified = AtomicBoolean(false)
     @Volatile
     private var terminal = false
+
+    /** True as soon as stop or failure closes admission, even while native cleanup is pending. */
+    val isTerminated: Boolean get() = terminal
+
     private val pendingBitmaps = ConcurrentLinkedQueue<Bitmap>()
 
     private class EncoderSession(val codec: MediaCodec) {
@@ -87,12 +91,14 @@ class ScreenRecordMediaCodecStrategy private constructor(private val builder: Bu
     private var codecCallbackThread: HandlerThread? = null
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
-            if (terminal) return
+            synchronized(failureGate) {
+                if (terminal) return
+                terminal = true
+                videoEncoderLoop.set(false)
+            }
             Handler(Looper.getMainLooper()).post {
-                if (!terminal) {
-                    runCatching { onRelease() }.onFailure {
-                        LogContext.log.e(TAG, "Revoked projection cleanup failed", it)
-                    }
+                runCatching { onRelease() }.onFailure {
+                    LogContext.log.e(TAG, "Revoked projection cleanup failed", it)
                 }
             }
         }
@@ -102,6 +108,7 @@ class ScreenRecordMediaCodecStrategy private constructor(private val builder: Bu
     private val projectionStopped = AtomicBoolean(false)
 
     @Suppress("WeakerAccess")
+    @Volatile
     var vpsSpsPpsBuf: ByteArray? = null
         private set
 
@@ -198,6 +205,7 @@ class ScreenRecordMediaCodecStrategy private constructor(private val builder: Bu
         fun setGoogleEncoder(useGoogleEncoder: Boolean) =
             apply { this.useGoogleEncoder = useGoogleEncoder }
 
+        /** Snapshots the settings. Subsequent builder changes do not affect the recorder. */
         fun build(): ScreenRecordMediaCodecStrategy {
             LogContext.log.i(
                 TAG,
@@ -205,7 +213,15 @@ class ScreenRecordMediaCodecStrategy private constructor(private val builder: Bu
                     "bitrate=$bitrate bitrateMode=$bitrateMode " +
                     "iFrameInterval=$iFrameInterval"
             )
-            return ScreenRecordMediaCodecStrategy(this)
+            // Rotation must never swap dimensions on the caller's builder.
+            val config = Builder(width, height, dpi, mediaProjection, screenDataListener)
+                .setEncodeType(encodeType)
+                .setFps(fps)
+                .setBitrate(bitrate)
+                .setBitrateMode(bitrateMode)
+                .setIFrameInterval(iFrameInterval)
+                .setGoogleEncoder(useGoogleEncoder)
+            return ScreenRecordMediaCodecStrategy(config)
         }
     }
 
@@ -220,7 +236,9 @@ class ScreenRecordMediaCodecStrategy private constructor(private val builder: Bu
         var callbackRegisteredDuringInit = false
         try {
             initializeEncoder()
-            val session = ProjectionEglSession { requestEglFailure(it) }
+            val session = ProjectionEglSession({ pendingBitmaps.size }) {
+                requestEglFailure(it)
+            }
             eglSession = session
             val projectionSurface = session.initialize(
                 checkNotNull(inputSurface), builder.width, builder.height
@@ -498,6 +516,7 @@ class ScreenRecordMediaCodecStrategy private constructor(private val builder: Bu
         }
     }
 
+    @Synchronized
     override fun getVideoSize(): Size = Size(builder.width, builder.height)
 
     /**
@@ -692,7 +711,7 @@ class ScreenRecordMediaCodecStrategy private constructor(private val builder: Bu
         val bytes = ByteArray(bufferSize)
         bb.get(bytes)
 
-        if (MediaCodec.BUFFER_FLAG_CODEC_CONFIG == flags) {
+        if (flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
             vpsSpsPpsBuf = bytes.copyOf()
             when (builder.encodeType) {
                 EncodeType.H264 -> LogContext.log.w(

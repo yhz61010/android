@@ -673,24 +673,14 @@ val Context.screenSurfaceRotation: Int
             error("Context can only be either Activity(Fragment) or Service.")
         }
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            if (this is Service) {
-
-                // On Android 11+, we can't get `display` directly from Service, it will cause
-                // the following exception:
-                // Tried to obtain display from a Context not associated with one.
-                // Only visual Contexts (such as Activity or one created with
-                // Context#createWindowContext)
-                // or ones created with Context#createDisplayContext are associated with displays.
-                // Other types of Contexts are typically related to background entities
-                // and may return an arbitrary display.
-                //
-                // So we need to get screen rotation from `DisplayManager`.
-                displayManager.getDisplay(Display.DEFAULT_DISPLAY).rotation
-            } else {
-                // display can be null when the context is not yet associated with one; fall back to
-                // the default display's rotation rather than crashing on `display!!` (M-A4).
-                display?.rotation ?: displayManager.getDisplay(Display.DEFAULT_DISPLAY).rotation
+            // A Service or a wrapped Activity context may have no associated display.
+            val current = try {
+                if (this is Activity) display else null
+            } catch (_: UnsupportedOperationException) {
+                null
             }
+            current?.rotation ?: displayManager.getDisplay(Display.DEFAULT_DISPLAY)?.rotation
+                ?: Surface.ROTATION_0
         } else {
             @Suppress("DEPRECATION")
             windowManager.defaultDisplay.rotation

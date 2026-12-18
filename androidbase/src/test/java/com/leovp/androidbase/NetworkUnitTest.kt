@@ -3,7 +3,8 @@ package com.leovp.androidbase
 import com.leovp.androidbase.utils.network.InternetUtil
 import com.leovp.log.LLog
 import com.leovp.log.LogContext
-import org.junit.jupiter.api.Assertions.assertArrayEquals
+import java.net.InetAddress
+import java.net.UnknownHostException
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
@@ -18,69 +19,30 @@ class NetworkUnitTest {
     }
 
     @Test
-    fun getIpsByName() {
-        var ips = InternetUtil.getIpsByHost("50d.win").toTypedArray()
-        assertArrayEquals(arrayOf("198.13.56.42", "2401:c080:1000:22be:5400:6ff:fe13:82f4"), ips)
+    fun trimsHostAndPreservesAllAddressesInResolverOrder() {
+        val v4 = InetAddress.getByName("192.0.2.1")
+        val v6 = InetAddress.getByName("2001:db8::1")
+        for (host in listOf("example.test", "example.test   ", "   example.test   ")) {
+            val addresses = InternetUtil.resolveHost(host) { query ->
+                assertEquals("example.test", query)
+                arrayOf(v6, v4)
+            }
+            assertEquals(listOf(v6.hostAddress, v4.hostAddress), addresses)
+        }
+    }
 
-        ips = InternetUtil.getIpsByHost("barcode.50d.win").toTypedArray()
-        // InternetUtil.getIpsByName("lib.leovp.com").toTypedArray().forEach { println(it) }
-        assertEquals("198.13.56.42", ips[0])
+    @Test
+    fun failedLookupReturnsEmptyList() {
+        val addresses = InternetUtil.resolveHost("missing.test") { throw UnknownHostException(it) }
+        assertEquals(emptyList<String>(), addresses)
+    }
 
-        ips = InternetUtil.getIpsByHost("leo vp.com").toTypedArray()
-        assertArrayEquals(emptyArray(), ips)
-
-        ips = InternetUtil.getIpsByHost("50d.win   ").toTypedArray()
-        assertArrayEquals(arrayOf("198.13.56.42", "2401:c080:1000:22be:5400:6ff:fe13:82f4"), ips)
-
-        ips = InternetUtil.getIpsByHost("   50d.win   ").toTypedArray()
-        assertEquals("198.13.56.42", ips[0])
-
-        ips = InternetUtil.getIpsByHost("203.107.43.165").toTypedArray()
-        assertArrayEquals(arrayOf("203.107.43.165"), ips)
-
-        ips = InternetUtil.getIpsByHost("203.1 7.43.165").toTypedArray()
-        assertArrayEquals(emptyArray(), ips)
-
-        ips = InternetUtil.getIpsByHost("203..43.165").toTypedArray()
-        assertArrayEquals(emptyArray(), ips)
-
-        ips = InternetUtil.getIpsByHost(".203.43.165").toTypedArray()
-        assertArrayEquals(emptyArray(), ips)
-
-        ips = InternetUtil.getIpsByHost("203.107.43.165   ").toTypedArray()
-        assertArrayEquals(arrayOf("203.107.43.165"), ips)
-
-        ips = InternetUtil.getIpsByHost("   203.107.43.165   ").toTypedArray()
-        assertArrayEquals(arrayOf("203.107.43.165"), ips)
-
-        ips = InternetUtil.getIpsByHost("dummy.dummy").toTypedArray()
-        assertArrayEquals(emptyArray(), ips)
-
-        ips = InternetUtil.getIpsByHost("http://leovp.com").toTypedArray()
-        assertArrayEquals(emptyArray(), ips)
-
-        ips = InternetUtil.getIpsByHost("https://leovp.com").toTypedArray()
-        assertArrayEquals(emptyArray(), ips)
-
-        ips = InternetUtil.getIpsByHost("http://leovp.com/abc").toTypedArray()
-        assertArrayEquals(emptyArray(), ips)
-
-        ips = InternetUtil.getIpsByHost("https://leovp.com/abc").toTypedArray()
-        assertArrayEquals(emptyArray(), ips)
-
-        ips = InternetUtil.getIpsByHost("http://www.cip.cc/175.162.7.41").toTypedArray()
-        assertArrayEquals(emptyArray(), ips)
-
-        ips = InternetUtil.getIpsByHost("leovp.com/resource/dummy").toTypedArray()
-        assertArrayEquals(emptyArray(), ips)
-
-        ips = InternetUtil.getIpsByHost("12345").toTypedArray()
-        assertArrayEquals(arrayOf("0.0.48.57"), ips)
-
-        ips = InternetUtil.getIpsByHost("abc").toTypedArray()
-        assertArrayEquals(emptyArray(), ips)
-
-        ips = InternetUtil.getIpsByHost("abc.b").toTypedArray()
-        assertArrayEquals(emptyArray(), ips)
+    @Test
+    fun resolvesNumericAddressesWithoutExternalDns() {
+        for (host in listOf("203.107.43.165", "203.107.43.165   ", "   203.107.43.165   ")) {
+            assertEquals(listOf("203.107.43.165"), InternetUtil.getIpsByHost(host))
+        }
+        assertEquals(listOf("0.0.48.57"), InternetUtil.getIpsByHost("12345"))
+        assertEquals(emptyList<String>(), InternetUtil.getIpsByHost("https://example.test/abc"))
     }
 }

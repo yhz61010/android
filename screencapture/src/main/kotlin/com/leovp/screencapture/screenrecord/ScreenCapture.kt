@@ -84,9 +84,9 @@ object ScreenCapture {
          * Also write an MP4 to [file], in addition to the stream delivered to the
          * [ScreenDataListener]. Null, the default, writes no MP4.
          *
-         * Only used in [BY_IMAGE_2_H26X] mode. Two things change when it is set:
-         * the file is only playable once the recorder has been released, because that is when the
-         * index is written; and on API 21-23 an H265 request is downgraded to H264, because
+         * Only used in [BY_IMAGE_2_H26X] mode. The recorder writes a temporary file in
+         * the same directory and replaces [file] only after successful finalization on release.
+         * On API 21-23 an H265 request is downgraded to H264, because
          * `MediaMuxer` cannot carry an HEVC track before API 24. Read the effective codec back
          * from [Screenshot2H26xStrategy.encodeType].
          */

@@ -103,9 +103,9 @@
   `AacDecoder`、`OpusDecoder` 与 `AudioPlayer` 构造器新增必填失败回调；升级后的调用方必须显式处理
   decoder 失败，且 JVM descriptor 已改变。stream player 会在完整释放 decoder、worker 与 AudioTrack
   后回调一次；显式停止与失败并发时共享同一个 teardown 屏障，不会重复释放。以上均为二进制不兼容
-  变更，升级后须重新编译。AAC 的
-  `AudioTrack.write()` 返回 0 或负值现在进入
-  失败终态，不再静默当作自然播放结束。OPUS 文件只把最后一个 start code 后的空 payload 视为自然结束，
+  变更，升级后须重新编译。AAC 和 OPUS 文件播放遇到 `AudioTrack.write()` 短写时会继续
+  写入剩余的完整 PCM 帧。正常播放时若返回非正数、超长或非整帧字节数，将报告播放失败。
+  OPUS 文件只把最后一个 start code 后的空 payload 视为自然结束，
   中间空帧仍报错；超过 8 KiB codec 输入上限的 payload 在分配前拒绝。MediaCodec 或 AAC/OPUS 文件
   播放器初始化抛出 `Error` 时也会先完整回滚已经创建的 codec、source 和 AudioTrack 再重新抛出；
   teardown 的 stop、worker join 与 decoder/output release 会全部尝试，首个失败外传、其余作为
@@ -201,7 +201,7 @@
     `ADPCMActivity` 的三连点改为 Job 链：新播放先 `NonCancellable` 地 join 上一个 Job 再建播放器。
 - **basenetty 生命周期改为挂起、非阻塞**：`BaseNettyServer.startServer()` / `stopServer()`
   由阻塞方法改为 `suspend fun`；`BaseNettyClient.release()` 签名不变，内部不再阻塞线程。
-  - **破坏性变更**：`startServer()` 不再阻塞到服务器关闭，绑定成功即返回；依赖"返回即已停止"的
+  - **破坏性变更**：`startServer()` 不再阻塞到服务器关闭，绑定且启动回调完成后返回；依赖"返回即已停止"的
     下游改用 `ServerConnectListener.onStopped()`。`stopServer()` 并行关闭两个 EventLoopGroup 且
     quiet period 为 0，关闭耗时由约 4 秒降到数百毫秒以内；netty 部分带 3 秒资源层超时，超时后
     仍完成状态迁移与 `onStopped()` 回调。
@@ -340,6 +340,18 @@
 
 ### 修复 (Fixed)
 
+- **双向语音 Demo** 在首个客户端完成 WebSocket 握手后才打开接收端麦克风。
+  其它连接无法接管通话，通话方断开后停止服务。同一角色运行或正在清理时忽略重复启动，
+  清理完成后可重新启动。语音和共享屏幕均检查消息长度，丢弃不完整的数据帧。
+- **共享屏幕 Demo** 仅向首个完成 WebSocket 握手的客户端发送视频并接受其控制指令。
+  后续连接被拒绝，断开不会中断已有会话。首个客户端断开、系统收回投影授权或编码失败时停止共享。
+  编码参数就绪后先发送配置，再请求关键帧。等待配置超时也会结束会话。
+- **录屏和截图** 保留开始录制前已到达的首帧，检查 EGL 时间戳设置与交换缓冲区的结果。
+  `Screenshot2H26xStrategy` 异步数据回调抛出异常后会停止录制并清理资源。
+  两种编码策略在构建时分别保存配置，后续修改 Builder 或旋转屏幕不会改变其它实例的配置。
+- **Netty 服务启动失败回滚**。服务端在 `onStarted()` 正常返回后才开始接受客户端，
+  回调中请勿等待客户端连接。回调抛出普通异常时先关闭监听端口，再通知 `onStartFailed()`，
+  调用方可在启动流程返回后使用同一实例重试。
 - **补齐停止与在途工作交错**：AAC/OPUS 回调和同步 codec worker 的实际处理异常在操作锁内
   保留，即使显式停止已关闭输入门禁，录音也不会把已有输出失败误报为成功；真实取消不误报。
   录屏 Demo 处理退休等待期间的旋转/截图拒绝及截图队列过载，单次截图拒绝不停止录制。
@@ -414,12 +426,13 @@
   `NetworkUtil` 的注册/注销不能承诺「失败回调不再投递任何业务事件」，已读取过 listener 的那一次
   调用仍可能并发完成。
 - **MP4 失败清理完整化**：`Mp4TrackWriter` 在 `addTrack()`/`start()`/`stop()` 抛出时仍释放 muxer；
-  只有 stop 成功写完索引才保留输出文件，否则删除不完整文件，`Error` 也不会绕过资源清理。
+  仅在编码正常结束、有视频样本、索引写完且 muxer 释放成功后，才用同目录临时文件替换目标。
+  失败时只清理本次临时文件，保留已有文件和目录。
 - **FloatView 生命周期竞态收敛**：宿主正在 finishing 时不会误展示同 tag 的旧窗口；销毁宿主 detach
   失败会进行有限次重试并最终释放库内所有权。API 21–25 的窗口类型改为合法的 `TYPE_PHONE`。
-- **Toast 任务和上下文隔离**：toast 请求与自动隐藏任务使用不同的 Handler token，显示新 toast
-  不再误删其它线程已投递的请求，显式取消仍会清理两类任务；未初始化访问被异常边界覆盖，单例只持有
-  application context。
+- **Toast 任务和上下文隔离**。`cancelToast()` 使取消前排队的显示请求失效，并取消自动隐藏任务。
+  即使后台线程发起的取消稍后才在主线程执行，也不会撤销取消后发出的新请求。
+  系统 Toast 优先使用 application context。
 - **网络监听不再泄漏 Activity 或串会话**：`NetworkMonitor` 与 `TrafficStatHelper` 只持有
   application context；每次启动创建独立 Wi-Fi listener，旧会话迟到事件不会覆盖新会话状态。
 - **Android 12+ Wi-Fi callback 失败可观测且安全脱钩**：注册/注销异常返回 `false` 并记录日志；
@@ -448,7 +461,11 @@
   - **行为变更**：警告 effect 的触发条件由 `remaining == warningThresholdMillis` 精确相等改为
     一次性的 `<=` 跨越判定——剩余时间现在来自时钟,不再会精确落在阈值上。发射的秒数取自
     `warningThresholdMillis`,与此前精确相等时的取值一致。
-  - `remainingTimeMillis` 始终输出 `duration, duration-1000, …, 0`，不会因恢复时刻早于一毫秒而重复值。
+  - `BaseViewModel` 现在会传递 `CountdownParam.enableWarning`。启用预警后可收到
+    `ShowWarning`，默认仍关闭。收到首次状态后立即停止或重置时，旧任务不会继续发布倒计时。
+  - 最后不足一秒按实际剩余时长等待，例如 2500 毫秒的倒计时在 2500 毫秒到期。
+    收到 `Stop` 时立即将 `remainingTimeMillis` 清空并将 `isCountingDown` 设为 `false`，
+    再次启动时从完整时长重新计时。
 - **`screencapture` 的 `setFps()` 现在真的控制采集速率，时间戳改取自单调时钟**：
   `Screenshot2H26xStrategy` 的采集循环此前 `delay(32.milliseconds)` 硬编码、完全不读
   `builder.fps`，而 EGL 时间戳与上报给 `ScreenDataListener` 的 PTS 都由 `frameIndex * 1_000_000 / fps`
@@ -781,8 +798,8 @@
 - **`ScreenCapture.Builder.setMp4OutputFile(File?)`**：在交给 `ScreenDataListener` 的裸流之外,
   额外写一份 MP4（仅 `BY_IMAGE_2_H26X` 模式）。默认 `null`,不产生 MP4；监听器收到的内容一字未改,
   现有调用方不受影响。由 `MediaMuxer` 封装,轨道从编码器报告的 `MediaFormat` 开启。
-  - **文件在录制器释放之后才可播放**——索引（`moov`）是那时才写出的；进程中途被杀则该 MP4 作废,
-    裸流不受影响。
+  - **目标目录必须可写**。录制期间数据写入同目录临时文件，录制器完成封装并释放后才替换目标。
+    进程中途被杀可能留下临时文件，旧目标保持不变，裸流不受影响。
   - **API 21-23 上请求 MP4 会把 H265 降级为 H264**：`MediaMuxer` 自 API 24 起才能写 HEVC 轨道。
     仅对设置了本项的调用方生效。实际编码格式可从 `Screenshot2H26xStrategy.encodeType` 读回。
 

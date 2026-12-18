@@ -106,6 +106,31 @@ class ProjectionEglSessionTest {
     }
 
     @Test
+    fun `static frames before startup and during rotation are each submitted once`() {
+        subject.initialize(mockk(), 320, 240)
+        emitFrame()
+        subject.setRecording(true)
+        subject.setRecording(true)
+        verify(exactly = 1) { EGL14.eglSwapBuffers(any(), any()) }
+
+        subject.detachOutput()
+        emitFrame()
+        subject.resize(240, 320)
+        subject.replaceOutput(mockk(), 240, 320)
+        subject.setRecording(true)
+        verify(exactly = 1) { EGL14.eglSwapBuffers(any(), any()) }
+
+        subject.detachOutput()
+        subject.resize(320, 240)
+        emitFrame()
+        subject.replaceOutput(mockk(), 320, 240)
+        subject.setRecording(true)
+        subject.setRecording(true)
+        assertNull(failure.get())
+        verify(exactly = 2) { EGL14.eglSwapBuffers(any(), any()) }
+    }
+
+    @Test
     fun `repeated cleanup throwable preserves the failure and completes retirement`() {
         subject.initialize(mockk<Surface>(), 2, 2)
         val error = IllegalStateException("repeated native cleanup failure")
@@ -236,6 +261,25 @@ class ProjectionEglSessionTest {
         assertNull(failure.get())
         verify(exactly = 2) { EGL14.eglSwapBuffers(any(), any()) }
         verify(exactly = 2) { GLES20.glDeleteFramebuffers(1, any(), 0) }
+    }
+
+    @Test
+    fun `the four screenshot slots include bitmaps waiting for a slow receiver`() {
+        subject.release()
+        val queued = mutableListOf<Bitmap>()
+        subject = ProjectionEglSession({ queued.size }) { failure.set(it) }
+        subject.initialize(mockk(), 2, 2)
+        subject.setRecording(true)
+        repeat(4) { subject.screenshot(1, 1) { queued.add(it) } }
+        emitFrame()
+        subject.setRecording(true)
+        assertEquals(4, queued.size)
+        assertFailsWith<IllegalStateException> { subject.screenshot(1, 1) {} }
+        queued.removeAt(0).recycle()
+        subject.screenshot(1, 1) { queued.add(it) }
+        subject.setRecording(true)
+        assertEquals(4, queued.size)
+        queued.forEach { it.recycle() }
     }
 
     @Test

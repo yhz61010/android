@@ -26,6 +26,8 @@ import kotlinx.coroutines.launch
  * Note that: If you don't need the countdown timer reset functionality,
  * set `countdownParam = null` in the parent class constructor within the subclass.
  * Or, using the predefined parameter `ScreenCountdownManager.CountdownParam.DEFAULT` if you wish.
+ * CountdownParam.enableWarning is now honored. Callers that opted in receive ShowWarning
+ * from the countdown effect flow. Leave it disabled to receive only Timeout.
  *
  *
  * Author: Michael Leo
@@ -88,7 +90,8 @@ abstract class BaseViewModel<State : BaseState, Action : BaseAction<State>>(
                 tag = tag,
                 countdownDurationMillis = countdownParam.countdownDurationMillis,
                 warningThresholdMillis = countdownParam.warningThresholdMillis,
-                enableAutoReset = countdownParam.enableAutoReset
+                enableAutoReset = countdownParam.enableAutoReset,
+                enableWarning = countdownParam.enableWarning
             )
 
             // observeCountdownEffects()

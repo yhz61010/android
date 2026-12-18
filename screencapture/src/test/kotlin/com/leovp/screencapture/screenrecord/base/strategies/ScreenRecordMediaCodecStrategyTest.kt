@@ -97,6 +97,19 @@ class ScreenRecordMediaCodecStrategyTest {
     }
 
     @Test
+    fun `rotation and caller edits cannot change each others dimensions`() {
+        val builder = ScreenRecordMediaCodecStrategy.Builder(320, 240, 160, projection, listener)
+        val strategy = builder.build().also { strategies += it }
+        builder.width = 640
+        strategy.onInit()
+        strategy.changeOrientation()
+        assertEquals(240, strategy.getVideoSize().width)
+        assertEquals(320, strategy.getVideoSize().height)
+        assertEquals(640, builder.width)
+        assertEquals(240, builder.height)
+    }
+
+    @Test
     fun `virtual display failure rolls back every acquired resource`() {
         ReflectionHelpers.setStaticField(Build.VERSION::class.java, "SDK_INT", 34)
         every {
@@ -610,6 +623,7 @@ class ScreenRecordMediaCodecStrategyTest {
 
         assertTrue(projectionCallback.isCaptured)
         projectionCallback.captured.onStop()
+        assertTrue(strategy.isTerminated)
         shadowOf(Looper.getMainLooper()).idle()
 
         verify(exactly = 1) { codec.release() }
@@ -676,6 +690,7 @@ class ScreenRecordMediaCodecStrategyTest {
         }
 
         callback.captured.onError(codec, failure)
+        assertTrue(strategy.isTerminated)
         callback.captured.onError(codec, failure)
         shadowOf(Looper.getMainLooper()).idle()
 

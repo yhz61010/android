@@ -9,6 +9,7 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import com.leovp.audio.base.AndroidFileAudioOutput
 import com.leovp.audio.base.FileAudioOutput
+import com.leovp.audio.base.writeFully
 import com.leovp.audio.base.bean.AudioDecoderInfo
 import com.leovp.audio.mediacodec.BaseMediaCodecSynchronous
 import com.leovp.bytes.toByteArray
@@ -117,9 +118,10 @@ class AacFilePlayer internal constructor(
                 TAG,
                 "PCM data[${chunkPCM.size}] isConfig=$isConfig isKeyFrame=$isKeyFrame"
             )
-            val writtenBytes = requireSuccessfulAacAudioWrite(audioOutput.write(chunkPCM))
             val pcmFrameBytes = Short.SIZE_BYTES * audioDecodeInfo.channelCount
-            writtenAudioFrames.addAndGet((writtenBytes / pcmFrameBytes).toLong())
+            if (audioOutput.writeFully(chunkPCM, pcmFrameBytes) { terminalStarted.get() }) {
+                writtenAudioFrames.addAndGet((chunkPCM.size / pcmFrameBytes).toLong())
+            }
         }
     }
 
@@ -356,11 +358,6 @@ class AacFilePlayer internal constructor(
         }
         releaseFailure?.let { throw it }
     }
-}
-
-internal fun requireSuccessfulAacAudioWrite(writtenBytes: Int): Int {
-    check(writtenBytes > 0) { "AudioTrack accepted no AAC PCM bytes: $writtenBytes" }
-    return writtenBytes
 }
 
 private sealed interface TerminalReason {

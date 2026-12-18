@@ -17,6 +17,7 @@ import io.netty.channel.ChannelPipeline
 import io.netty.channel.group.ChannelGroup
 import io.netty.channel.group.DefaultChannelGroup
 import io.netty.channel.nio.NioEventLoopGroup
+import io.netty.channel.SingleThreadEventLoop
 import io.netty.channel.socket.SocketChannel
 import io.netty.channel.socket.nio.NioServerSocketChannel
 import io.netty.handler.codec.http.HttpObjectAggregator
@@ -93,6 +94,8 @@ abstract class BaseNettyServer protected constructor(
         .channel(NioServerSocketChannel::class.java)
         .handler(LoggingHandler(LogLevel.INFO))
         .option(ChannelOption.SO_BACKLOG, 1024)
+        // Do not accept children from a bind that the startup callback may still reject.
+        .option(ChannelOption.AUTO_READ, false)
         .childOption(ChannelOption.TCP_NODELAY, true)
         .childOption(ChannelOption.SO_KEEPALIVE, true)
         .childOption(
@@ -185,6 +188,10 @@ abstract class BaseNettyServer protected constructor(
      * [java.util.concurrent.RejectedExecutionException] (event executor terminated) is reported
      * the same way rather than thrown.
      *
+     * Client acceptance starts after [ServerConnectListener.onStarted] returns. Do not wait
+     * for clients in that callback. If it throws an ordinary exception, the listener socket
+     * is closed before reporting startup failure. The same instance can retry until stopped.
+     *
      * The bind itself is bounded by [NETTY_BIND_TIMEOUT_IN_MILLS] and reported through
      * [ServerConnectListener.CONNECTION_ERROR_SERVER_START_ERROR] when it runs out. That bound
      * belongs here because this wait holds [lifecycleMutex].
@@ -217,77 +224,78 @@ abstract class BaseNettyServer protected constructor(
                 )
                 return@withLock
             }
-            var bindFuture: ChannelFuture? = null
-            try {
-                val future = bootstrap.bind(port)
-                bindFuture = future
-                // Bounded like the shutdown is, and for a stronger reason: this wait holds
-                // lifecycleMutex, so a bind that never completes takes stopServer() down with
-                // it. Held in a local val rather than read back through the nullable var, which
-                // a lambda cannot smart-cast.
-                val bound = withTimeoutOrNull(NETTY_BIND_TIMEOUT_IN_MILLS) {
-                    future.awaitCompletion()
-                }
-                if (bound == null) {
-                    LogContext.log.e(
-                        tag,
-                        "===== Bind did not finish within " +
-                            "${NETTY_BIND_TIMEOUT_IN_MILLS}ms ====="
-                    )
-                    // Close it: the bind may still land inside the boss loop, and serverChannel
-                    // is never assigned on this path, so stopServer() would find nothing to
-                    // close and the port would stay held for good.
-                    future.channel().close()
-                    // FAILED, not STOPPED: the two event loop groups are still alive, and a
-                    // later stopServer() must stay free to release them.
-                    connectState.set(ServerConnectStatus.FAILED)
-                    connectionListener.onStartFailed(
-                        this,
-                        ServerConnectListener.CONNECTION_ERROR_SERVER_START_ERROR,
-                        "Bind timed out after ${NETTY_BIND_TIMEOUT_IN_MILLS}ms"
-                    )
-                    return@withLock
-                }
-                serverChannel = future.channel()
+            val channel = bindChannel() ?: return@withLock
+            val failure = try {
                 connectState.set(ServerConnectStatus.STARTED)
-                LogContext.log.i(tag, "===== Start successfully =====")
-                // Observe the close instead of blocking on it. The listener costs nothing and
-                // keeps the log line the old closeFuture().sync() produced when it returned.
-                serverChannel.closeFuture().addListener {
+                channel.closeFuture().addListener {
                     LogContext.log.i(tag, "===== Server channel closed =====")
                 }
                 connectionListener.onStarted(this)
-            } catch (e: RejectedExecutionException) {
-                LogContext.log.e(tag, "===== RejectedExecutionException: ${e.message} =====", e)
-                LogContext.log.e(
-                    tag,
-                    "Netty server had already been released. You must re-initialize it again."
-                )
-                connectState.set(ServerConnectStatus.FAILED)
-                connectionListener.onStartFailed(
-                    this,
-                    ServerConnectListener.CONNECTION_ERROR_ALREADY_RELEASED,
-                    e.message
-                )
+                channel.config().isAutoRead = true
+                serverChannel = channel
+                return@withLock
+            } catch (error: Throwable) {
+                error
+            }
+            connectState.set(ServerConnectStatus.FAILED)
+            closeFailedBind(channel)
+            if (failure is CancellationException || failure !is Exception) throw failure
+            connectionListener.onStartFailed(
+                this,
+                ServerConnectListener.CONNECTION_ERROR_SERVER_START_ERROR,
+                failure.message
+            )
+        }
+    }
+
+    private suspend fun bindChannel(): Channel? {
+        var bindFuture: ChannelFuture? = null
+        val failure = try {
+            val future = bootstrap.bind(port)
+            bindFuture = future
+            val bound = withTimeoutOrNull(NETTY_BIND_TIMEOUT_IN_MILLS) {
+                future.awaitCompletion()
+            }
+            if (bound != null) return future.channel()
+            IllegalStateException("Bind timed out after ${NETTY_BIND_TIMEOUT_IN_MILLS}ms")
+        } catch (error: Throwable) {
+            error
+        }
+
+        // A timed-out or cancelled bind may still succeed on the boss loop.
+        bindFuture?.channel()?.let { closeFailedBind(it) }
+        if (failure is CancellationException || failure !is Exception) throw failure
+        connectState.set(ServerConnectStatus.FAILED)
+        val code = if (failure is RejectedExecutionException) {
+            ServerConnectListener.CONNECTION_ERROR_ALREADY_RELEASED
+        } else {
+            ServerConnectListener.CONNECTION_ERROR_SERVER_START_ERROR
+        }
+        connectionListener.onStartFailed(this, code, failure.message)
+        return null
+    }
+
+    private suspend fun closeFailedBind(channel: Channel) = withContext(NonCancellable) {
+        shutdownBounded {
+            val loop = if (channel.isRegistered) {
+                channel.eventLoop() as? SingleThreadEventLoop
+            } else {
+                null
+            }
+            try {
+                channel.close().awaitOrLog("Close failed bind")
+                if (loop == null || loop.isShuttingDown) return@shutdownBounded
+                // NIO may complete close before the selector processes the cancelled key.
+                // Cross a selector turn before a failure listener can rebind the same port.
+                val retired = loop.newPromise<Unit>()
+                loop.executeAfterEventLoopIteration {
+                    loop.execute { retired.trySuccess(Unit) }
+                }
+                retired.awaitOrLog("Retire failed bind")
             } catch (e: CancellationException) {
-                // Cancelling the caller is not a start failure. Letting it fall through to the
-                // Exception branch below would hand the listener an onStartFailed() nobody asked
-                // for - CancellationException is an ordinary Exception subclass on the JVM.
-                //
-                // The bind itself carries on inside the boss loop and may well succeed. Close the
-                // channel, or a cancelled start leaves a bound server nothing can ever stop:
-                // serverChannel is never assigned, so stopServer() would return false for good.
-                // Only the port is freed here; the two event loop groups outlive a cancelled start
-                // just as they outlive a failed one, and need a new instance to be left behind.
-                bindFuture?.channel()?.close()
                 throw e
             } catch (e: Exception) {
-                connectState.set(ServerConnectStatus.FAILED)
-                connectionListener.onStartFailed(
-                    this,
-                    ServerConnectListener.CONNECTION_ERROR_SERVER_START_ERROR,
-                    e.message
-                )
+                LogContext.log.e(tag, "Failed to close the rejected server channel.", e)
             }
         }
     }

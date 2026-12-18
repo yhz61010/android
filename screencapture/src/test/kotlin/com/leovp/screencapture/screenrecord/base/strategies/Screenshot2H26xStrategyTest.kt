@@ -1,6 +1,15 @@
 package com.leovp.screencapture.screenrecord.base.strategies
 
 import android.app.Activity
+import android.graphics.Bitmap
+import android.opengl.EGLExt
+import com.leovp.screencapture.screenshot.CaptureUtil
+import com.leovp.screencapture.screenrecord.base.TextureRenderer
+import io.mockk.mockkConstructor
+import io.mockk.mockkObject
+import java.io.File
+import java.lang.ref.WeakReference
+import java.nio.ByteBuffer
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.opengl.EGL14
@@ -9,6 +18,7 @@ import android.opengl.EGLContext
 import android.opengl.EGLDisplay
 import android.opengl.EGLSurface
 import android.os.Build
+import com.leovp.screencapture.screenrecord.base.Mp4TrackWriter
 import com.leovp.screencapture.screenrecord.base.ScreenDataListener
 import io.mockk.every
 import io.mockk.mockk
@@ -83,6 +93,108 @@ class Screenshot2H26xStrategyTest {
             }
         } finally {
             unmockkAll()
+        }
+    }
+
+    @Test
+    fun `a clean EOS and shutdown allow MP4 replacement`() = checkFinalization(publish = true)
+
+    @Test
+    fun `encoder stop failure after EOS prevents MP4 replacement`() {
+        every { codec.stop() } throws IllegalStateException("Stop failed")
+        checkFinalization(publish = false)
+    }
+
+    @Test
+    fun `failure returning the EOS buffer prevents MP4 replacement`() {
+        every { codec.releaseOutputBuffer(7, false) } throws IllegalStateException("Return failed")
+        checkFinalization(publish = false)
+    }
+
+    private fun checkFinalization(publish: Boolean) = runBlocking {
+        subject.onInit()
+        subject.onStart()
+        val writer = mockk<Mp4TrackWriter>(relaxed = true)
+        ReflectionHelpers.setField(subject, "mp4Writer", writer)
+        every { codec.getOutputBuffer(7) } returns null
+        every { codec.signalEndOfInputStream() } answers {
+            val info = MediaCodec.BufferInfo().apply {
+                set(0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+            }
+            callback.captured.onOutputBufferAvailable(codec, 7, info)
+        }
+        withTimeout(3_000) { subject.releaseAndJoin() }
+        verify(exactly = 1) { codec.releaseOutputBuffer(7, false) }
+        verify(exactly = 1) { codec.stop() }
+        verify(exactly = 1) { codec.release() }
+        verify(exactly = 1) { writer.close(publish) }
+    }
+
+    @Test
+    fun `throwing data callback ends recording and reports once after release`() {
+        val failure = IllegalStateException("Listener failed")
+        val reported = CountDownLatch(1)
+        every { codec.getOutputBuffer(7) } returns ByteBuffer.wrap(byteArrayOf(1))
+        every { listener.onDataUpdate(any(), any(), any()) } throws failure
+        every { listener.onError(failure) } answers { reported.countDown() }
+        subject.onInit()
+        subject.onStart()
+        val info = MediaCodec.BufferInfo().apply { set(0, 1, 0, 0) }
+        callback.captured.onOutputBufferAvailable(codec, 7, info)
+
+        assertTrue(reported.await(3, TimeUnit.SECONDS))
+        assertNull(subject.h26xEncoder)
+        verify(exactly = 1) { codec.releaseOutputBuffer(7, false) }
+        verify(exactly = 1) { codec.release() }
+        verify(exactly = 1) { listener.onError(failure) }
+    }
+
+    @Test
+    fun `presentation failure recycles the screenshot and releases the encoder`() =
+        checkRenderFailure(present = false)
+
+    @Test
+    fun `swap failure recycles the screenshot and releases the encoder`() =
+        checkRenderFailure(present = true)
+
+    private fun checkRenderFailure(present: Boolean) {
+        val activity = mockk<Activity>(relaxed = true)
+        val frame = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
+        val reported = CountDownLatch(1)
+        mockkObject(CaptureUtil)
+        mockkConstructor(TextureRenderer::class)
+        mockkStatic(EGLExt::class)
+        every { CaptureUtil.takeScreenshot(any<WeakReference<Activity>>(), any()) } returns frame
+        every { anyConstructed<TextureRenderer>().draw(any(), any(), any(), any()) } returns Unit
+        every { EGLExt.eglPresentationTimeANDROID(any(), any(), any()) } returns present
+        every { EGL14.eglSwapBuffers(any(), any()) } returns false
+        every { listener.onError(any()) } answers { reported.countDown() }
+        subject.startRecord(activity)
+
+        assertTrue(reported.await(3, TimeUnit.SECONDS))
+        assertTrue(frame.isRecycled)
+        assertNull(subject.h26xEncoder)
+        verify(exactly = if (present) 1 else 0) { EGL14.eglSwapBuffers(any(), any()) }
+        verify(exactly = 1) { listener.onError(ofType<IllegalStateException>()) }
+    }
+
+    @Test
+    fun `MP4 fallback never changes a raw recorder or the callers settings`() {
+        ReflectionHelpers.setStaticField(Build.VERSION::class.java, "SDK_INT", 23)
+        val hevc = ScreenRecordMediaCodecStrategy.EncodeType.H265
+        val builder = Screenshot2H26xBuilder(320, 240, 160, listener).setEncodeType(hevc)
+        val muxed = builder.setMp4OutputFile(File("unused.mp4")).build()
+        val raw = builder.setMp4OutputFile(null).build()
+        try {
+            assertEquals(hevc, builder.encodeType)
+            builder.setEncodeType(ScreenRecordMediaCodecStrategy.EncodeType.H264)
+            assertEquals(hevc, raw.encodeType)
+            assertEquals(ScreenRecordMediaCodecStrategy.EncodeType.H264, muxed.encodeType)
+        } finally {
+            runBlocking {
+                muxed.releaseAndJoin()
+                raw.releaseAndJoin()
+            }
         }
     }
 

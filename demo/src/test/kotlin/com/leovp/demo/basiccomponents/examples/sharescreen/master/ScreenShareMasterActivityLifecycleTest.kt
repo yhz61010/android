@@ -9,6 +9,7 @@ import android.widget.TextView
 import com.leovp.android.exts.screenSurfaceRotation
 import com.leovp.demo.R
 import io.mockk.every
+import io.mockk.verify
 import io.mockk.mockk
 import io.mockk.mockkStatic
 import io.mockk.unmockkAll
@@ -101,7 +102,7 @@ class ScreenShareMasterActivityLifecycleTest {
         }
         every { service.startScreenShare(any()) } answers {
             events.add("capture")
-            Unit
+            true
         }
         try {
             assertEquals(serviceRequestDetails(), 1, shadowOf(application).allStartedServices.size)
@@ -164,6 +165,51 @@ class ScreenShareMasterActivityLifecycleTest {
             controller.pause().stop().destroy()
             discardNetworkWork(activity)
             shadowOf(Looper.getMainLooper()).idle()
+        }
+    }
+
+    @Test
+    fun `revocation stops the foreground service without destroying the bound owner`() {
+        val service = mockk<MediaProjectionService>(relaxed = true)
+        every { service.startScreenShare(any()) } returns true
+        configureBinding(service)
+        val controller = Robolectric.buildActivity(ScreenShareMasterActivity::class.java).setup()
+        val activity = controller.get()
+        suppressNetworkServer(activity)
+        try {
+            dispatchCaptureResult(activity, Activity.RESULT_OK, Intent("consent"))
+            val session = field(activity, "session") as ScreenShareSession
+            session.onCaptureStopped()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertNull(field(activity, "session"))
+            assertTrue(field(activity, "bound") as Boolean)
+            assertFalse(field(activity, "serviceStarted") as Boolean)
+            verify(exactly = 1) { service.stopScreenShare() }
+            verify(exactly = 1) { service.stopForeground(1) }
+            assertNotNull(shadowOf(RuntimeEnvironment.getApplication()).nextStoppedService)
+            dispatchCaptureResult(activity, Activity.RESULT_OK, Intent("again"))
+            assertNotNull(field(activity, "session"))
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun `rejected capture never launches a server and releases foreground ownership`() {
+        val service = mockk<MediaProjectionService>(relaxed = true)
+        every { service.startScreenShare(any()) } returns false
+        configureBinding(service)
+        val controller = Robolectric.buildActivity(ScreenShareMasterActivity::class.java).setup()
+        val activity = controller.get()
+        suppressNetworkServer(activity)
+        try {
+            dispatchCaptureResult(activity, Activity.RESULT_OK, Intent("consent"))
+            assertNull(field(activity, "serverJob"))
+            assertNull(field(activity, "session"))
+            assertFalse(field(activity, "serviceStarted") as Boolean)
+            assertNotNull(shadowOf(RuntimeEnvironment.getApplication()).nextStoppedService)
+        } finally {
+            controller.pause().stop().destroy()
         }
     }
 
@@ -232,6 +278,10 @@ class ScreenShareMasterActivityLifecycleTest {
             activeTick.join(5_000)
             shadowOf(Looper.getMainLooper()).idle()
             assertEquals("The live observer must still deliver rotations", 1, rotations.get())
+            setField(activity, "lastScreenRotation", 2)
+            task.run()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals("Half turns preserve encoder dimensions", 1, rotations.get())
             setField(activity, "lastScreenRotation", -1)
             val oldTick = Thread { task.run() }
             oldTick.start()
@@ -331,18 +381,19 @@ class ScreenShareMasterActivityLifecycleTest {
         var listener: ScreenDataUpdateListener? = null
         every { service.screenDataUpdateListener = any() } answers { listener = firstArg() }
         configureBinding(service)
-        val controller = Robolectric.buildActivity(ScreenShareMasterActivity::class.java).create()
+        every { service.startScreenShare(any()) } returns true
+        every { service.isSharing } returns true
+        every { service.vpsSpsPps } returns byteArrayOf(1)
+        val controller = Robolectric.buildActivity(ScreenShareMasterActivity::class.java).setup()
         val activity = controller.get()
-        shadowOf(Looper.getMainLooper()).idle()
-        val oldListener = requireNotNull(listener)
+        suppressNetworkServer(activity)
+        dispatchCaptureResult(activity, Activity.RESULT_OK, Intent("consent"))
+        val oldListener = requireNotNull(listener) as ScreenShareSession
         val text = activity.findViewById<TextView>(R.id.txtInfo)
         text.text = "sentinel"
-        setField(activity, "clientChannel", mockk<Channel>(relaxed = true))
-        setField(
-            activity,
-            "webSocketServerHandler",
-            mockk<ScreenShareMasterActivity.WebSocketServerHandler>(relaxed = true)
-        )
+        val channel = mockk<Channel>(relaxed = true)
+        every { channel.isActive } returns true
+        oldListener.onHandshake(channel) { _, _, _ -> true }
         try {
             val producer = Thread { oldListener.onUpdate(byteArrayOf(1, 2), 7, 100) }
             producer.start()
@@ -356,7 +407,7 @@ class ScreenShareMasterActivityLifecycleTest {
                     binder
                 )
             }
-            if (destroy) controller.destroy()
+            if (destroy) controller.pause().stop().destroy()
             shadowOf(Looper.getMainLooper()).idle()
             val expected = if (destroy || replace) {
                 "sentinel"
@@ -365,7 +416,7 @@ class ScreenShareMasterActivityLifecycleTest {
             }
             assertEquals(expected, text.text.toString())
         } finally {
-            if (!destroy) controller.destroy()
+            if (!destroy) controller.pause().stop().destroy()
             shadowOf(Looper.getMainLooper()).idle()
         }
     }

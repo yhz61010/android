@@ -16,6 +16,7 @@ import com.leovp.screencapture.screenrecord.base.ScreenDataListener
 import com.leovp.screencapture.screenrecord.ScreenCapture
 import com.leovp.screencapture.screenrecord.base.strategies.ScreenRecordMediaCodecStrategy
 import io.mockk.every
+import io.mockk.verify
 import io.mockk.mockk
 import io.mockk.mockkConstructor
 import io.mockk.mockkObject
@@ -120,6 +121,8 @@ class MediaProjectionServiceLifecycleTest {
         val events = CopyOnWriteArrayList<String>()
         val processor = RecordingProcessor(events, false) { service.screenProcessor }
         val callbacks = prepareProjectionCallbacks(service, processor, events).callbacks
+        val receiver = mockk<ScreenDataUpdateListener>(relaxed = true)
+        service.screenDataUpdateListener = receiver
         var closes = 0
         setField(
             service,
@@ -139,6 +142,8 @@ class MediaProjectionServiceLifecycleTest {
             assertTrue(events.indexOf("register") < events.indexOf("init"))
             val oldCallback = callbacks.first()
             oldCallback.onStop()
+            assertFalse(service.isSharing)
+            verify(exactly = 1) { receiver.onCaptureStopped() }
             val cleaned = CountDownLatch(1)
             handler.post { cleaned.countDown() }
             assertTrue(cleaned.await(5, TimeUnit.SECONDS))

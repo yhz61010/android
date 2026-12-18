@@ -45,6 +45,7 @@ class AudioReceiver {
     // Volatile where stopServer() reads them - see AudioSender for the pairing with `stopping`.
     @Volatile
     private var receiverServer: AudioReceiverWebSocket? = null
+    @Volatile
     private var receiverHandler: AudioReceiverWebSocketHandler? = null
 
     @Volatile
@@ -58,7 +59,12 @@ class AudioReceiver {
     private var recAudioQueue = ArrayBlockingQueue<ByteArray>(10)
     private var receiveAudioQueue = ArrayBlockingQueue<ByteArray>(64)
 
-    private val ioScope = CoroutineScope(Dispatchers.IO)
+    private val ioScope = CoroutineScope(
+        Dispatchers.IO + CoroutineExceptionHandler { _, error ->
+            LogContext.log.e(TAG, "Audio receiver worker failed", error)
+            cleanupScope.launch { stopServer() }
+        }
+    )
 
     /**
      * Teardown runs here rather than on [ioScope]: stopServer() terminates ioScope itself, and the
@@ -78,6 +84,7 @@ class AudioReceiver {
 
     /** Makes the Activity path and the netty callback path share one teardown. */
     private val teardownGate = SuspendTeardownGate()
+    internal val isStopped: Boolean get() = teardownGate.isComplete
 
     /**
      * Set before teardown starts, checked by everything that builds a new resource - once before
@@ -85,7 +92,7 @@ class AudioReceiver {
      *
      * The one-shot gate guarantees teardown runs once; it cannot guarantee nobody builds new
      * resources afterwards. Two things still can: startServer() builds the player before the
-     * server is up, and onClientConnected() builds the recorder and both workers. Either would
+     * server is up, and onHandshake() builds the recorder and both workers. Either would
      * leave an AudioRecord or an AudioTrack that the already-consumed gate refuses to release.
      * The check before building turns most of them away; the re-check after publishing catches a
      * stopServer() that ran in between and read the field as null - the publisher then waits for
@@ -95,9 +102,6 @@ class AudioReceiver {
     private val stopping = AtomicBoolean(false)
 
     private val connectionListener = object : ServerConnectListener<BaseNettyServer> {
-        private var nettyServer: BaseNettyServer? = null
-        private var clientChannel: Channel? = null
-
         // private val opusFile by lazy { ctx!!.createFile("audio_rcv.opus") }
         // private var opusOs: BufferedOutputStream? = null
         override fun onStarted(netty: BaseNettyServer) {
@@ -115,23 +119,36 @@ class AudioReceiver {
         }
 
         override fun onClientConnected(netty: BaseNettyServer, clientChannel: Channel) {
-            if (stopping.get()) return
-            nettyServer = netty
-            this.clientChannel = clientChannel
-            LogContext.log.i(TAG, "onClientConnected: ${clientChannel.remoteAddress()}")
-            ctx?.toast("onClientConnected: ${clientChannel.remoteAddress()}", debug = true)
-            val recorder = startMicRecording()
-            micRecorder = recorder
+            if (stopping.get()) clientChannel.close()
+        }
+
+        fun onHandshake(clientChannel: Channel) {
             if (stopping.get()) {
-                // stopServer() ran between the check above and this assignment and saw no
-                // recorder, so nothing else will ever stop it.
-                cleanupScope.launch {
-                    teardownGate.awaitCompletion()
-                    recorder.stopRecordAndJoin()
-                }
+                clientChannel.close()
                 return
             }
-            sendRecAudioThread()
+            ctx?.toast("Audio connected: ${clientChannel.remoteAddress()}", debug = true)
+            try {
+                val recorder = createRecorder()
+                try {
+                    recorder.startRecord()
+                } finally {
+                    // Publish even on start failure so teardown can release the microphone.
+                    micRecorder = recorder
+                    if (stopping.get()) {
+                        cleanupScope.launch {
+                            teardownGate.awaitCompletion()
+                            recorder.stopRecordAndJoin()
+                        }
+                    }
+                }
+            } catch (error: Exception) {
+                LogContext.log.e(TAG, "Microphone start failed", error)
+                cleanupScope.launch { stopServer() }
+                return
+            }
+            if (stopping.get()) return
+            sendRecAudioThread(clientChannel)
             startPlayThread()
         }
 
@@ -141,6 +158,7 @@ class AudioReceiver {
             data: Any?,
             action: Int
         ) {
+            if (stopping.get() || receiverHandler?.owns(clientChannel) != true) return
             val audioData = data as ByteArray
             // LogContext.log.i(TAG, "onReceivedData Length=${audioData.size}
             // Queue=${receiveAudioQueue.size} " +
@@ -150,6 +168,7 @@ class AudioReceiver {
         }
 
         override fun onClientDisconnected(netty: BaseNettyServer, clientChannel: Channel) {
+            if (receiverHandler?.owns(clientChannel) != true) return
             LogContext.log.w(TAG, "onClientDisconnected: ${clientChannel.remoteAddress()}")
             ctx?.toast("onClientDisconnected: ${clientChannel.remoteAddress()}", debug = true)
             cleanupScope.launch { stopServer() }
@@ -161,8 +180,7 @@ class AudioReceiver {
             cleanupScope.launch { stopServer() }
         }
 
-        /** Builds and starts the recorder; the caller publishes it and re-checks `stopping`. */
-        private fun startMicRecording(): MicRecorder = MicRecorder(
+        private fun createRecorder(): MicRecorder = MicRecorder(
             AudioActivity.audioEncoderInfo,
             object : MicRecorder.RecordCallback {
                 override fun onRecording(data: ByteArray, isConfig: Boolean, isKeyFrame: Boolean) {
@@ -177,6 +195,7 @@ class AudioReceiver {
                 }
 
                 override fun onStop(stopResult: Boolean) {
+                    if (!stopResult && !stopping.get()) cleanupScope.launch { stopServer() }
                 }
             },
             defaultAudioType,
@@ -185,7 +204,7 @@ class AudioReceiver {
             // it here would let the far end hear its own echo.
             audioSource = MediaRecorder.AudioSource.VOICE_COMMUNICATION,
             enableAdvancedFeatures = true
-        ).apply { startRecord() }
+        )
 
         /**
          * Blocks on the queue rather than polling it every 10ms. Polling capped the drain at
@@ -199,7 +218,7 @@ class AudioReceiver {
          * equivalent for teardown is runInterruptible below: without it a parked take() would
          * outlive the scope's cancellation and hang the join in stopServer().
          */
-        private fun sendRecAudioThread() {
+        private fun sendRecAudioThread(clientChannel: Channel) {
             ioScope.launch {
                 while (true) {
                     ensureActive()
@@ -208,10 +227,8 @@ class AudioReceiver {
                     // Dispatchers.IO thread after the scope is cancelled until another item
                     // happened to arrive - which, after stopServer(), never comes.
                     val pcmData = runInterruptible { recAudioQueue.take() }
-                    runCatching {
-                        // LogContext.log.i(TAG, "Rec pcm[${pcmData.size}]")
-                        receiverHandler?.sendAudioToClient(clientChannel!!, pcmData)
-                    }.onFailure { it.printStackTrace() }
+                    if (stopping.get() || !clientChannel.isActive) break
+                    receiverHandler?.sendAudioToClient(clientChannel, pcmData)
                 }
             }
         }
@@ -242,6 +259,7 @@ class AudioReceiver {
             AudioActivity.audioDecoderInfo,
             onFailure = { error ->
                 LogContext.log.e(TAG, "Received audio playback failed", error)
+                cleanupScope.launch { stopServer() }
             },
             type = defaultAudioType,
             usage = AudioActivity.AUDIO_ATTR_USAGE,
@@ -257,7 +275,7 @@ class AudioReceiver {
         // stopped, that assignment never happened at all while the server was up.
         val server = AudioReceiverWebSocket(10020, connectionListener)
         receiverServer = server
-        receiverHandler = AudioReceiverWebSocketHandler(server)
+        receiverHandler = AudioReceiverWebSocketHandler(server, connectionListener::onHandshake)
         server.initHandler(receiverHandler)
         try {
             server.startServer()
@@ -308,7 +326,7 @@ class AudioReceiver {
         require(ownerJob == null || callerJob == null || !ownerJob.containsJob(callerJob)) {
             "stopServer() must be called from outside AudioReceiver's own scope"
         }
-        // Before the gate: onClientConnected() builds the MicRecorder and both workers, and the
+        // Before the gate: onHandshake() builds the MicRecorder and both workers, and the
         // server is only stopped in the last step below, so a client arriving mid-teardown would
         // otherwise hand this instance resources the consumed gate can no longer release.
         stopping.set(true)

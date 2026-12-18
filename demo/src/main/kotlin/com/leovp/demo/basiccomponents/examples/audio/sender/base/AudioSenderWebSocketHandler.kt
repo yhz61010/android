@@ -7,7 +7,7 @@ import com.leovp.bytes.asByteAndForceToBytes
 import com.leovp.bytes.toBytesLE
 import io.netty.channel.ChannelHandler
 import io.netty.channel.ChannelHandlerContext
-import io.netty.handler.codec.http.websocketx.WebSocketFrame
+import com.leovp.demo.basiccomponents.examples.readMediaFrame
 
 /**
  * Author: Michael Leo
@@ -17,21 +17,8 @@ import io.netty.handler.codec.http.websocketx.WebSocketFrame
 class AudioSenderWebSocketHandler(private val netty: BaseNettyClient) :
     BaseClientChannelInboundHandler<Any>(netty) {
     override fun onReceivedData(ctx: ChannelHandlerContext, msg: Any) {
-        val receivedByteBuf = (msg as WebSocketFrame).content().retain()
-        // Data Length
-        receivedByteBuf.readIntLE()
-        // Command ID
-        receivedByteBuf.readByte()
-        // Protocol version
-        receivedByteBuf.readByte()
-
-        runCatching {
-            val bodyBytes = ByteArray(receivedByteBuf.readableBytes())
-            receivedByteBuf.getBytes(6, bodyBytes)
-            receivedByteBuf.release()
-
-            netty.connectionListener.onReceivedData(netty, bodyBytes)
-        }
+        val frame = readMediaFrame(msg) ?: return
+        netty.connectionListener.onReceivedData(netty, frame.payload)
     }
 
     fun sendAudioToServer(audioData: ByteArray): Boolean = runCatching {

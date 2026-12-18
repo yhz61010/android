@@ -44,6 +44,8 @@ internal class SuspendTeardownGate {
     private val started = AtomicBoolean(false)
     private val completed = CompletableDeferred<Throwable?>()
 
+    val isComplete: Boolean get() = completed.isCompleted
+
     /**
      * Suspends until the teardown has run to completion, without becoming its leader and without
      * rethrowing its failure.

@@ -38,6 +38,7 @@ internal class Mp4TrackWriter(
 ) {
 
     private var muxer: Mp4Muxer? = null
+    private var pendingFile: File? = null
     private var trackIndex = NO_TRACK
     private var samplesWritten = 0L
     private var samplesDroppedBeforeTrack = 0L
@@ -56,7 +57,11 @@ internal class Mp4TrackWriter(
     fun onOutputFormat(format: MediaFormat) {
         if (broken || muxer != null) return
         try {
-            val created = muxerFactory(outputFile)
+            val directory = checkNotNull(outputFile.absoluteFile.parentFile)
+            check(!outputFile.isDirectory) { "MP4 destination is a directory" }
+            val pending = File.createTempFile(".recording-", ".mp4.tmp", directory)
+            pendingFile = pending
+            val created = muxerFactory(pending)
             muxer = created
             trackIndex = created.addTrack(format)
             created.start()
@@ -104,10 +109,10 @@ internal class Mp4TrackWriter(
      * Finishes the file. Must run for the MP4 to be playable, and must not run while [write] can
      * still be called.
      *
-     * A file with no samples is deleted instead of left behind: [MediaMuxer.stop] rejects an empty
-     * track, so what would remain is a zero-length `.mp4` that only looks like a recording.
+     * Publish only a complete recording. The previous destination stays intact until the
+     * temporary file has been finalized and released in the same directory.
      */
-    fun close() {
+    fun close(success: Boolean = true) {
         val target = muxer
         muxer = null
         if (samplesDroppedBeforeTrack > 0) {
@@ -121,31 +126,25 @@ internal class Mp4TrackWriter(
             // Either the track never opened or fail() already tore it down. Nothing to finish.
             return
         }
-        var completed = false
-        try {
-            if (samplesWritten > 0) {
-                target.stop()
-                completed = true
-                LogContext.log.i(
-                    TAG,
-                    "MP4 closed with $samplesWritten sample(s). dstFile=${outputFile.absolutePath}"
-                )
-            } else {
-                LogContext.log.w(TAG, "MP4 had no samples; discarding ${outputFile.name}")
+        val stopped = runCatching {
+            if (samplesWritten > 0) target.stop()
+        }.onFailure { LogContext.log.e(TAG, "MP4 stop failed", it) }
+        val released = runCatching { target.release() }
+            .onFailure { LogContext.log.e(TAG, "MP4 release failed", it) }
+
+        if (success && samplesWritten > 0 && stopped.isSuccess && released.isSuccess) {
+            val pending = checkNotNull(pendingFile)
+            // Never delete the original to work around a failed replacement.
+            val published = runCatching { pending.renameTo(outputFile) }.getOrDefault(false)
+            if (published) {
+                pendingFile = null
+                return
             }
-        } catch (error: Throwable) {
-            LogContext.log.e(TAG, "MP4 stop failed; ${outputFile.name} is incomplete", error)
-        } finally {
-            runCatching { target.release() }
-                .onFailure { LogContext.log.e(TAG, "MP4 release failed", it) }
-            if (!completed) discardOutputFile()
+            LogContext.log.w(TAG, "Failed to publish MP4: ${outputFile.name}")
         }
+        discardPendingFile()
     }
 
-    /**
-     * Gives up on this file for good and removes it. Partial MP4 output is worse than none: it
-     * has no `moov`, so it is not playable, but it still looks like a finished recording.
-     */
     private fun fail(message: String, error: Throwable) {
         broken = true
         LogContext.log.e(TAG, "MP4 writing stopped. $message", error)
@@ -155,12 +154,14 @@ internal class Mp4TrackWriter(
             runCatching { target.release() }
                 .onFailure { LogContext.log.e(TAG, "MP4 release failed after $message", it) }
         }
-        discardOutputFile()
+        discardPendingFile()
     }
 
-    private fun discardOutputFile() {
-        runCatching { if (outputFile.exists()) outputFile.delete() }
-            .onFailure { LogContext.log.e(TAG, "Could not delete ${outputFile.name}", it) }
+    private fun discardPendingFile() {
+        val pending = pendingFile ?: return
+        pendingFile = null
+        runCatching { check(pending.delete() || !pending.exists()) }
+            .onFailure { LogContext.log.e(TAG, "Could not delete ${pending.name}", it) }
     }
 
     companion object {

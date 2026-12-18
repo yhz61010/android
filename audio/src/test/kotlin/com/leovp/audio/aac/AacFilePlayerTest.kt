@@ -21,17 +21,6 @@ import kotlinx.coroutines.withTimeout
 
 class AacFilePlayerTest {
     @Test
-    fun `non-positive AudioTrack writes are terminal failures`() {
-        listOf(0, -6).forEach { result ->
-            val error = assertFailsWith<IllegalStateException> {
-                requireSuccessfulAacAudioWrite(result)
-            }
-
-            assertEquals("AudioTrack accepted no AAC PCM bytes: $result", error.message)
-        }
-    }
-
-    @Test
     fun `second play leaves the active AAC session untouched`() = runTest {
         val fixture = Fixture()
         val player = fixture.createPlayer()

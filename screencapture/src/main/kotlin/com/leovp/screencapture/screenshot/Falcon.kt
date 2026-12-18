@@ -133,8 +133,13 @@ object Falcon {
             }
         }
         val bitmap = createBitmap(maxWidth, maxHeight, config)
-        drawRootsToBitmap(viewRoots, bitmap)
-        return bitmap
+        try {
+            drawRootsToBitmap(viewRoots, bitmap)
+            return bitmap
+        } catch (error: Throwable) {
+            bitmap.recycle()
+            throw error
+        }
     }
 
     /**
@@ -162,10 +167,15 @@ object Falcon {
                 latch.countDown()
             }
         }
-        if (!latch.await(MAIN_THREAD_CAPTURE_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
-            // Giving up does not stop the main-thread turn: it still runs and still produces a
-            // full-screen bitmap nobody will claim. Queue the recycle behind it, on the same
-            // looper, so a busy main thread does not leave one such bitmap per timed-out frame.
+        val finished = try {
+            latch.await(MAIN_THREAD_CAPTURE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        } catch (interrupted: InterruptedException) {
+            // The UI task may still be drawing. Recycle only after that task finishes.
+            activity.runOnUiThread { captured.getAndSet(null)?.recycle() }
+            Thread.currentThread().interrupt()
+            throw interrupted
+        }
+        if (!finished) {
             activity.runOnUiThread { captured.getAndSet(null)?.recycle() }
             throw UnableToTakeScreenshotException(
                 "Main thread did not draw the screenshot within ${MAIN_THREAD_CAPTURE_TIMEOUT_MS}ms"
@@ -189,10 +199,7 @@ object Falcon {
     }
 
     private fun drawRootToBitmap(config: ViewRootData, bitmap: Bitmap) {
-        // Roots are collected on the caller's thread and drawn later on the main thread. A
-        // window can be added or removed in between, and drawing a view whose AttachInfo is
-        // already gone throws inside View.onDrawScrollIndicators(). Re-check here, where the
-        // answer is reliable because this runs on the main thread.
+        // A detached root may still be in the window list during teardown.
         if (!config.view.isAttachedToWindow) {
             LogContext.log.w(TAG, "Skip detached window while taking screenshot")
             return

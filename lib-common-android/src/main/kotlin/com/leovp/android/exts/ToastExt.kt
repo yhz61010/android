@@ -29,6 +29,7 @@ import com.leovp.android.utils.API
 import com.leovp.floatview.FloatView
 import com.leovp.floatview.FloatViewShowResult
 import com.leovp.kotlin.utils.SingletonHolder
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Author: Michael Leo
@@ -36,7 +37,8 @@ import com.leovp.kotlin.utils.SingletonHolder
  */
 
 private val mainHandler = Handler(Looper.getMainLooper())
-private val toastRequestToken = Any()
+private val cancelGeneration = AtomicLong()
+private var appliedCancellation = 0L // Main thread only.
 private val dismissToken = Any()
 
 /**
@@ -170,37 +172,23 @@ fun Context.toast(
     bgColor: String? = null,
     error: Boolean = false,
 ) {
-    if (Looper.myLooper() == Looper.getMainLooper()) {
-        showToast(
-            ctx = this,
-            msg = msg,
-            longDuration = longDuration,
-            origin = origin,
-            debug = debug,
-            textColor = textColor,
-            bgColor = bgColor,
-            error = error
-        )
-    } else {
-        // Be sure toast can be shown in thread
-        HandlerCompat.postDelayed(
-            mainHandler,
-            {
-                showToast(
-                    ctx = this,
-                    msg = msg,
-                    longDuration = longDuration,
-                    origin = origin,
-                    debug = debug,
-                    textColor = textColor,
-                    bgColor = bgColor,
-                    error = error
-                )
-            },
-            toastRequestToken,
-            0L
-        )
+    val generation = cancelGeneration.get()
+    val show = {
+        if (generation == cancelGeneration.get()) {
+            applyCancellation(generation)
+            showToast(
+                ctx = this,
+                msg = msg,
+                longDuration = longDuration,
+                origin = origin,
+                debug = debug,
+                textColor = textColor,
+                bgColor = bgColor,
+                error = error
+            )
+        }
     }
+    if (Looper.myLooper() == Looper.getMainLooper()) show() else mainHandler.post(show)
 }
 
 // ==========
@@ -212,7 +200,8 @@ private var toast: Toast? = null
 private const val FLOAT_VIEW_TAG = "leo-enhanced-custom-toast"
 
 private fun showSystemToast(ctx: Context, message: String, duration: Int) {
-    Toast.makeText(ctx, message, duration).show()
+    val application = ctx.applicationContext ?: ctx
+    toast = Toast.makeText(application, message, duration).also { it.show() }
 }
 
 /**
@@ -356,22 +345,23 @@ private fun showToast(
     }
 }
 
-/**
- * This method also works in thread.
- */
+/** Cancels current and queued toasts without discarding subsequent requests. */
 fun cancelToast() {
-    val cancelAction = {
-        mainHandler.removeCallbacksAndMessages(toastRequestToken)
-        mainHandler.removeCallbacksAndMessages(dismissToken)
-        toast?.cancel()
-        toast = null
-        FloatView.with(FLOAT_VIEW_TAG).remove()
-    }
+    val generation = cancelGeneration.incrementAndGet()
     if (Looper.myLooper() == Looper.getMainLooper()) {
-        cancelAction()
+        applyCancellation(generation)
     } else {
-        mainHandler.post(cancelAction)
+        mainHandler.post { applyCancellation(generation) }
     }
+}
+
+private fun applyCancellation(generation: Long) {
+    if (generation <= appliedCancellation) return
+    appliedCancellation = generation
+    mainHandler.removeCallbacksAndMessages(dismissToken)
+    toast?.cancel()
+    toast = null
+    FloatView.with(FLOAT_VIEW_TAG).remove()
 }
 
 private fun setDrawableIcon(ctx: Context, tv: TextView) {

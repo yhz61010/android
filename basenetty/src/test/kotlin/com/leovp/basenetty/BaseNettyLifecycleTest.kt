@@ -650,6 +650,44 @@ class BaseNettyLifecycleTest {
             }
         }
 
+    @Test
+    fun `failed start callback closes the port before failure notification and permits retry`() =
+        runBlocking {
+            val port = ServerSocket(0).use { it.localPort }
+            val listener = RecordingServerListener()
+            var attempts = 0
+            val server = TestServer(
+                object : ServerConnectListener<BaseNettyServer> by listener {
+                    override fun onStarted(netty: BaseNettyServer) {
+                        if (++attempts <= 5) error("Startup rejected")
+                    }
+
+                    override fun onStartFailed(netty: BaseNettyServer, code: Int, msg: String?) {
+                        ServerSocket(port).use { assertTrue(it.isBound) }
+                        listener.onStartFailed(netty, code, msg)
+                    }
+                },
+                port
+            )
+            server.initHandler(TestServerHandler(server))
+            try {
+                repeat(5) {
+                    server.startServer()
+                    assertEquals(ServerConnectStatus.FAILED, server.connectState.get())
+                    assertEquals(
+                        ServerConnectListener.CONNECTION_ERROR_SERVER_START_ERROR,
+                        listener.startFailedCodes[it]
+                    )
+                }
+                server.startServer()
+                assertEquals(ServerConnectStatus.STARTED, server.connectState.get())
+                assertEquals(6, attempts)
+            } finally {
+                server.stopServer()
+            }
+            assertEquals(1, listener.stoppedCount.get())
+        }
+
     private class TestServer(
         listener: ServerConnectListener<BaseNettyServer> = RecordingServerListener(),
         port: Int = 0,

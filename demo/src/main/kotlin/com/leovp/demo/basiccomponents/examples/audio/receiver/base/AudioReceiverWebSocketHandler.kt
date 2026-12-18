@@ -8,31 +8,39 @@ import com.leovp.bytes.toBytesLE
 import io.netty.channel.Channel
 import io.netty.channel.ChannelHandler
 import io.netty.channel.ChannelHandlerContext
-import io.netty.handler.codec.http.websocketx.WebSocketFrame
+import io.netty.handler.codec.http.websocketx.WebSocketServerProtocolHandler
+import java.util.concurrent.atomic.AtomicReference
+import com.leovp.demo.basiccomponents.examples.readMediaFrame
 
 /**
  * Author: Michael Leo
  * Date: 20-11-10 上午10:15
  */
 @ChannelHandler.Sharable
-class AudioReceiverWebSocketHandler(private val netty: BaseNettyServer) :
-    BaseServerChannelInboundHandler<Any>(netty) {
-    override fun onReceivedData(ctx: ChannelHandlerContext, msg: Any) {
-        val receivedByteBuf = (msg as WebSocketFrame).content().retain()
-        // Data Length
-        receivedByteBuf.readIntLE()
-        // Command ID
-        receivedByteBuf.readByte()
-        // Protocol version
-        receivedByteBuf.readByte()
+class AudioReceiverWebSocketHandler(
+    private val netty: BaseNettyServer,
+    private val onHandshake: (Channel) -> Unit,
+) : BaseServerChannelInboundHandler<Any>(netty) {
+    private val owner = AtomicReference<Channel?>()
 
-        runCatching {
-            val bodyBytes = ByteArray(receivedByteBuf.readableBytes())
-            receivedByteBuf.getBytes(6, bodyBytes)
-            receivedByteBuf.release()
+    fun owns(channel: Channel): Boolean = owner.get() === channel
 
-            netty.connectionListener.onReceivedData(netty, ctx.channel(), bodyBytes)
+    override fun userEventTriggered(ctx: ChannelHandlerContext, evt: Any?) {
+        if (evt is WebSocketServerProtocolHandler.HandshakeComplete) {
+            val channel = ctx.channel()
+            if (!channel.isActive || !owner.compareAndSet(null, channel)) {
+                channel.close()
+                return
+            }
+            onHandshake(channel)
         }
+        super.userEventTriggered(ctx, evt)
+    }
+
+    override fun onReceivedData(ctx: ChannelHandlerContext, msg: Any) {
+        if (!owns(ctx.channel())) return
+        val frame = readMediaFrame(msg) ?: return
+        netty.connectionListener.onReceivedData(netty, ctx.channel(), frame.payload)
     }
 
     fun sendAudioToClient(clientChannel: Channel, audioData: ByteArray): Boolean = runCatching {

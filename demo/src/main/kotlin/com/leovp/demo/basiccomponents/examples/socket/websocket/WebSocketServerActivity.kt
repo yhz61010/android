@@ -145,7 +145,7 @@ class WebSocketServerActivity :
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        binding.tvServerIp.text = NetworkUtil.getIp()[0]
+        binding.tvServerIp.text = NetworkUtil.getIp().firstOrNull().orEmpty()
         binding.btnStop.isEnabled = false
 
         binding.btnStop.setOnSingleClickListener {

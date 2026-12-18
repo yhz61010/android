@@ -7,6 +7,7 @@ import com.leovp.log.base.userOp
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -17,6 +18,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.ensureActive
 
 /**
  * DO NOT forget to enable LifecycleAware component to use countdown feature.
@@ -114,6 +116,11 @@ class ScreenCountdownManager internal constructor(
      */
     val countdownEffect: SharedFlow<CountdownEffect> = _countdownEffect.asSharedFlow()
 
+    /**
+     * Stop now clears the remaining time and resets the state immediately. Start always
+     * counts from the configured duration, including a final tick shorter than one second.
+     */
+    @Synchronized
     fun handleCountdownEvent(event: CountdownEvent) {
         when (event) {
             is CountdownEvent.Start -> startCountdown()
@@ -134,12 +141,14 @@ class ScreenCountdownManager internal constructor(
 
     private fun startCountdown() {
         i(tag) { "=====> startCountdown() <=====" }
-        stopCountdown()
+        countdownJob?.cancel()
 
-        countdownJob = scope.launch {
+        // An immediate collector may call Stop or Reset while the first state is published.
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             var remaining = countdownDurationMillis
             // d(tag) { "-----> Screen countdown remaining=${remaining.div(1000)}s" }
             _countdownState.update {
+                ensureActive()
                 it.copy(
                     remainingTimeMillis = remaining,
                     isCountingDown = true
@@ -155,13 +164,14 @@ class ScreenCountdownManager internal constructor(
             var warningEmitted = false
 
             while (remaining > 0) {
-                nextTickAtMillis += tickMillis
+                nextTickAtMillis += minOf(tickMillis, remaining)
                 val waitMillis = nextTickAtMillis - elapsedMillisSince(startedAtNanos)
                 if (waitMillis > 0) delay(waitMillis.milliseconds)
                 remaining = (countdownDurationMillis - nextTickAtMillis).coerceAtLeast(0L)
                 // d(tag) { "-----> Screen countdown remaining=${remaining.div(1000)}s" }
 
                 _countdownState.update {
+                    ensureActive()
                     it.copy(remainingTimeMillis = remaining)
                 }
 
@@ -177,21 +187,22 @@ class ScreenCountdownManager internal constructor(
             }
 
             _countdownState.update {
-                it.copy(
-                    remainingTimeMillis = null,
-                    isCountingDown = false
-                )
+                ensureActive()
+                CountdownState()
             }
 
+            ensureActive()
             _countdownEffect.emit(CountdownEffect.Timeout)
-            // setOnCountdownTimeout?.invoke()
         }
+        countdownJob = job
+        job.start()
     }
 
     private fun stopCountdown() {
         i(tag) { "=====> stopCountdown() <=====" }
         countdownJob?.cancel()
         countdownJob = null
+        _countdownState.value = CountdownState()
     }
 
     private fun resetCountdown(showLog: Boolean = true) {

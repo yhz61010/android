@@ -100,6 +100,33 @@ class ToastExtTest {
         verify(exactly = 2) { windowManager.addView(any(), any()) }
     }
 
+    @Test
+    fun `worker cancellation discards only earlier requests`() {
+        val manager = createWindowManager()
+        val context = createVisualContext(manager)
+        ShadowSettings.setCanDrawOverlays(true)
+        thread {
+            context.toast("old")
+            cancelToast()
+            context.toast("new")
+        }.join()
+        shadowOf(activity.mainLooper).idleFor(Duration.ZERO)
+
+        verify(exactly = 1) { manager.addView(any(), any()) }
+        assertTrue(FloatView.with("leo-enhanced-custom-toast").exist())
+    }
+
+    @Test
+    fun `queued cancellation does not dismiss a newer main thread toast`() {
+        val context = createVisualContext(createWindowManager())
+        ShadowSettings.setCanDrawOverlays(true)
+        thread { cancelToast() }.join()
+        context.toast("new")
+        shadowOf(activity.mainLooper).idleFor(Duration.ZERO)
+
+        assertTrue(FloatView.with("leo-enhanced-custom-toast").exist())
+    }
+
     private fun createWindowManager(): WindowManager {
         val realWindowManager = activity.getSystemService(Activity.WINDOW_SERVICE) as WindowManager
         return mockk<WindowManager>(relaxed = true) {
